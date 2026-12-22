@@ -1,0 +1,29 @@
+# Android & Java
+/.local/
+/build/
+/dist/
+*/build/
+.gradle/
+.idea/
+local.properties
+*.jks
+*.keystore
+*.apk
+*.aab
+*.class
+
+# Python & Native Solvers
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Large Raw GNSS Field Logs (commit curated samples under datasets/ explicitly)
+logs/
+*.ubx
+*.rtcm3
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
