@@ -7,7 +7,12 @@
 
 **999ROBOT Dual-Phone DGPS** (`com.robot999.dgps`) is a standalone **Android 10+ (`API 29 ~ 35`)** dual-smartphone Differential GNSS (Double-Differenced Carrier-Phase + TDCP + IMU ESKF) high-precision positioning studio and real-time accuracy judgment engine built for **999ROBOT** outdoor mobile robots. Two ordinary Android 10+ smartphones install the **same ~57 KB single APK**—one placed at the yard origin as **Base Station**, one mounted on the 999ROBOT 1.5 m mast as **Rover**—streaming raw `GnssMeasurementsEvent` L1/L5 + B1I/B2a observations over zero-server Wi-Fi Hotspot UDP (`< 1.1 KB/s` at `1 Hz`).
 
-本项目面向 **Android 10 及以上（`API 29 ~ 35`）** 智能手机，无需采购千元级专用测绘 RTK 基站硬件，两部安卓手机安装**同一个超轻量 APK（约 `57 KB`）**，一台切换为 **基准站（Base）** 固定放置于导航原点，另一台切换为 **流动站（Rover）** 搭载于 999ROBOT 的 1.5 米立柱顶端，通过手机热点 Wi-Fi UDP 零流量直连，实时完成双频（`GPS L1/L5`、`北斗 B1I/B1C/B2a`、`Galileo E1/E5a`）星间-站间双差载波相位、历元间载波差分（TDCP）、50 Hz 手机 IMU 融合解算与**六维实时精度评判**。
+本项目面向 **Android 10 及以上（`API 29 ~ 35`）** 智能手机，无需采购千元级专用测绘 RTK 基站硬件，两部安卓手机安装**同一个超轻量 APK（约 `62 KB`）**，一台切换为 **基准站 / 室内监控台（Base）** 固定放置，另一台切换为 **机载主控大脑（Rover）** 搭载于 999ROBOT 的 1.5 米立柱顶端，通过手机热点 Wi-Fi UDP 零流量直连，实时完成双频（`GPS L1/L5`、`北斗 B1I/B1C/B2a`、`Galileo E1/E5a`）星间-站间双差载波相位、历元间载波差分（TDCP）、50 Hz 手机 IMU 融合解算与**六维实时精度评判 + 3 分钟零仪器快速测精**。
+
+### 图文使用手册与 12 页 PPT 演示文稿
+- **16:9 图文并茂 PPT 课件**：[`docs/999ROBOT_双手机机载主控_室内外高精度定位与快速测精指南.pptx`](./docs/999ROBOT_双手机机载主控_室内外高精度定位与快速测精指南.pptx)（12 页高清架构图、室内外详细用法、测试矩阵与 3 分钟快速测精法）
+- **在线图文使用与快速测精手册**：[`docs/INDOOR_OUTDOOR_USAGE_AND_RAPID_TEST_GUIDE.md`](./docs/INDOOR_OUTDOOR_USAGE_AND_RAPID_TEST_GUIDE.md)
+- **3 分钟 O-A-B 免罗盘快速精度评定脚本**：`python -B solver/rapid_accuracy_test.py --demo`
 
 ---
 

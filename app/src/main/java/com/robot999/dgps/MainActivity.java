@@ -137,7 +137,7 @@ public final class MainActivity extends Activity implements AndroidGnssCollector
         // 6. Rover Precision Calibration & Ground-Truth Verification Action Row
         roverActionRow = row();
         btnOriginCalib = smallAction("原点3s标定", BLUE, this::promptKnownOriginCalibration);
-        btnTapeVerify = smallAction("标尺精度核验", GREEN, this::promptTapeMeasureVerification);
+        btnTapeVerify = smallAction("3分钟快测", GREEN, this::promptRapidAccuracyWizard);
         btnTargetIp = smallAction("对端IP", GRAY, this::promptUnicastIp);
         btnRecordLog = smallAction("录日志", GRAY, this::toggleJsonlLogging);
         roverActionRow.addView(btnOriginCalib, lp(0, 40, 1.15f));
@@ -354,6 +354,60 @@ public final class MainActivity extends Activity implements AndroidGnssCollector
                     }
                 })
                 .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void promptRapidAccuracyWizard() {
+        PrecisionJudge judge = engine.getJudge();
+        PrecisionJudge.RapidAccuracySession rs = judge.getRapidSession();
+        String status = "进度: "
+                + (rs.hasOrigin() ? "[✓起点O] " : "[待锁O] ")
+                + (rs.hasPointA() ? "[✓标尺A]" : "[待锁A]");
+        String[] items = new String[]{
+                "Step 1 · 锁定起点 O (静置10~30s测静态噪底)",
+                "Step 2 · 锁定卷尺点 A (默认2.000m免罗盘弦长检验)",
+                "Step 3 · 跑圈回起点 O (输出闭环归零与总评报告)",
+                "单点卷尺距离核验 (自定义距离)...",
+                "重置快速测精会话"
+        };
+        new AlertDialog.Builder(this)
+                .setTitle("3分钟快速测精 · " + status)
+                .setItems(items, (d, which) -> {
+                    if (which == 0) {
+                        String msg = rs.captureStep1Origin(judge.getRecentWindowSnapshot());
+                        Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+                    } else if (which == 1) {
+                        EditText inp = new EditText(this);
+                        inp.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+                        inp.setText("2.000");
+                        new AlertDialog.Builder(this)
+                                .setTitle("Step 2 · 输入 O->A 卷尺真实距离 (米)")
+                                .setView(inp)
+                                .setPositiveButton("锁定点A并算误差", (d2, w2) -> {
+                                    try {
+                                        double dist = Double.parseDouble(inp.getText().toString().trim());
+                                        String msg = rs.captureStep2TapePointA(judge.getRecentWindowSnapshot(), dist);
+                                        new AlertDialog.Builder(this).setTitle("Step 2 定距结果").setMessage(msg).setPositiveButton("继续Step 3跑圈", null).show();
+                                    } catch (Throwable e) {
+                                        Toast.makeText(this, "请输入有效米数", Toast.LENGTH_SHORT).show();
+                                    }
+                                }).show();
+                    } else if (which == 2) {
+                        PrecisionJudge.RapidTestReport rep = rs.captureStep3LoopClosureAtOrigin(judge.getRecentWindowSnapshot());
+                        new AlertDialog.Builder(this)
+                                .setTitle("快速测精总评证书")
+                                .setMessage(rep.summaryZh)
+                                .setPositiveButton("完成", null)
+                                .show();
+                    } else if (which == 3) {
+                        promptTapeMeasureVerification();
+                    } else if (which == 4) {
+                        rs.reset();
+                        judge.clearWindow();
+                        radarView.clearTrail();
+                        Toast.makeText(this, "已重置快速测精会话与轨迹", Toast.LENGTH_SHORT).show();
+                    }
+                })
                 .show();
     }
 

@@ -49,10 +49,168 @@ public final class PrecisionJudge {
     private final Deque<double[]> recentEnuWindow = new ArrayDeque<>();
     private static final int MAX_WINDOW = 60;
 
+    /**
+     * Three-Step Zero-Instrument Rapid Accuracy Measurement Session ("O -> A -> Loop O" in < 3 minutes).
+     * Eliminates magnetic compass / True-North alignment error by comparing Euclidean 2D chord length
+     * ||p_A - p_O||_2D directly against a household tape measure, plus dynamic loop-closure ||p_end - p_O||_2D.
+     */
+    public static final class RapidTestReport {
+        public final double staticJitter2dM;
+        public final double trueChordM;
+        public final double measuredChordM;
+        public final double chordAbsErrorM;
+        public final double loopClosureError2dM;
+        public final double loopClosureErrorUpM;
+        public final double totalPathLengthM;
+        public final RawGnssTypes.PrecisionGrade overallGrade;
+        public final String summaryZh;
+
+        public RapidTestReport(
+                double staticJitter2dM, double trueChordM, double measuredChordM,
+                double chordAbsErrorM, double loopClosureError2dM, double loopClosureErrorUpM,
+                double totalPathLengthM, RawGnssTypes.PrecisionGrade overallGrade, String summaryZh) {
+            this.staticJitter2dM = staticJitter2dM;
+            this.trueChordM = trueChordM;
+            this.measuredChordM = measuredChordM;
+            this.chordAbsErrorM = chordAbsErrorM;
+            this.loopClosureError2dM = loopClosureError2dM;
+            this.loopClosureErrorUpM = loopClosureErrorUpM;
+            this.totalPathLengthM = totalPathLengthM;
+            this.overallGrade = overallGrade;
+            this.summaryZh = summaryZh;
+        }
+    }
+
+    public static final class RapidAccuracySession {
+        private double[] originMeanEnu = null;
+        private double originStaticJitter2dM = 0.0;
+        private double[] pointAMeanEnu = null;
+        private double trueChordLengthM = 2.000;
+        private double accumulatedPathM = 0.0;
+        private double[] lastTrackEnu = null;
+
+        public void reset() {
+            originMeanEnu = null;
+            originStaticJitter2dM = 0.0;
+            pointAMeanEnu = null;
+            accumulatedPathM = 0.0;
+            lastTrackEnu = null;
+        }
+
+        public void feedTrajectoryPoint(double e, double n, double u) {
+            if (!Double.isFinite(e) || !Double.isFinite(n)) return;
+            if (lastTrackEnu != null) {
+                double step = Math.hypot(e - lastTrackEnu[0], n - lastTrackEnu[1]);
+                if (step > 0.005 && step < 15.0) accumulatedPathM += step;
+            }
+            lastTrackEnu = new double[]{e, n, u};
+        }
+
+        /** Step 1: Lock starting point O mean & static jitter from recent stationary window (e.g. 10-30s). */
+        public String captureStep1Origin(Collection<double[]> windowSamples) {
+            List<double[]> pts = tailSamples(windowSamples, 20);
+            if (pts.size() < 3) return "样本不足（请在起点 O 静置至少 5 秒）";
+            originMeanEnu = meanEnu(pts);
+            originStaticJitter2dM = std2d(pts, originMeanEnu);
+            accumulatedPathM = 0.0;
+            lastTrackEnu = originMeanEnu.clone();
+            return String.format(Locale.US,
+                    "Step1 起点O已锁定 (%d历元): E=%+.3fm N=%+.3fm | 静态抖动=%.1f cm",
+                    pts.size(), originMeanEnu[0], originMeanEnu[1], originStaticJitter2dM * 100.0);
+        }
+
+        /** Step 2: Lock tape-measure point A (at true distance L meters from O, any azimuth!) & compute chord error. */
+        public String captureStep2TapePointA(Collection<double[]> windowSamples, double trueTapeDistanceM) {
+            if (originMeanEnu == null) return "请先执行 Step 1 锁定起点 O";
+            List<double[]> pts = tailSamples(windowSamples, 10);
+            if (pts.size() < 3) return "样本不足（请在标尺点 A 静置至少 5 秒）";
+            pointAMeanEnu = meanEnu(pts);
+            trueChordLengthM = trueTapeDistanceM;
+            double chord = Math.hypot(pointAMeanEnu[0] - originMeanEnu[0], pointAMeanEnu[1] - originMeanEnu[1]);
+            double errCm = (chord - trueTapeDistanceM) * 100.0;
+            return String.format(Locale.US,
+                    "Step2 标尺点A已锁定: 卷尺真值=%.3fm 测得弦长=%.3fm | 定距误差=%+.1f cm",
+                    trueTapeDistanceM, chord, errCm);
+        }
+
+        /** Step 3: Robot drives loop O -> A -> B -> O and stops back on starting mark O; outputs full RapidTestReport. */
+        public RapidTestReport captureStep3LoopClosureAtOrigin(Collection<double[]> windowSamples) {
+            List<double[]> pts = tailSamples(windowSamples, 8);
+            if (originMeanEnu == null || pts.size() < 2) {
+                return new RapidTestReport(0, trueChordLengthM, 0, 9.9, 9.9, 9.9, 0,
+                        RawGnssTypes.PrecisionGrade.DEGRADED, "请先完成 Step 1 起点 O 采样后再执行归零闭环评定");
+            }
+            double[] endMean = meanEnu(pts);
+            double loop2d = Math.hypot(endMean[0] - originMeanEnu[0], endMean[1] - originMeanEnu[1]);
+            double loopUp = Math.abs(endMean[2] - originMeanEnu[2]);
+
+            double measuredChord = (pointAMeanEnu != null)
+                    ? Math.hypot(pointAMeanEnu[0] - originMeanEnu[0], pointAMeanEnu[1] - originMeanEnu[1])
+                    : 0.0;
+            double chordAbsErr = (pointAMeanEnu != null) ? Math.abs(measuredChord - trueChordLengthM) : loop2d;
+
+            // Worst-case composite metric across static jitter (x2 for 95%), chord scale error, and loop closure error
+            double composite95 = Math.max(2.0 * originStaticJitter2dM, Math.max(chordAbsErr, loop2d));
+            RawGnssTypes.PrecisionGrade grade = classifyEmpiricalR95(composite95);
+            double driftPct = (accumulatedPathM > 0.5) ? (loop2d / accumulatedPathM * 100.0) : 0.0;
+
+            String summary = String.format(Locale.US,
+                    "【3分钟快速测精报告 · %s】\n"
+                    + "1. 起点静稳噪底 (2D RMS): %.1f cm\n"
+                    + "2. 免罗盘卷尺弦长 (真值 %.3fm vs 实测 %.3fm): 绝对误差 %.1f cm\n"
+                    + "3. 动态闭环归零误差 (行程 %.1fm): 水平 %.1f cm / 高程 %.1f cm (漂移率 %.2f%%)",
+                    grade.titleZh,
+                    originStaticJitter2dM * 100.0,
+                    trueChordLengthM, measuredChord, chordAbsErr * 100.0,
+                    accumulatedPathM, loop2d * 100.0, loopUp * 100.0, driftPct);
+
+            return new RapidTestReport(
+                    originStaticJitter2dM, trueChordLengthM, measuredChord,
+                    chordAbsErr, loop2d, loopUp, accumulatedPathM, grade, summary);
+        }
+
+        public boolean hasOrigin() { return originMeanEnu != null; }
+        public boolean hasPointA() { return pointAMeanEnu != null; }
+
+        private static List<double[]> tailSamples(Collection<double[]> src, int maxCount) {
+            List<double[]> all = new ArrayList<>(src);
+            int from = Math.max(0, all.size() - maxCount);
+            return all.subList(from, all.size());
+        }
+
+        private static double[] meanEnu(List<double[]> pts) {
+            double se = 0, sn = 0, su = 0;
+            for (double[] p : pts) { se += p[0]; sn += p[1]; su += p[2]; }
+            int n = pts.size();
+            return new double[]{se / n, sn / n, su / n};
+        }
+
+        private static double std2d(List<double[]> pts, double[] mean) {
+            if (pts.size() < 2) return 0.0;
+            double v = 0;
+            for (double[] p : pts) {
+                double de = p[0] - mean[0], dn = p[1] - mean[1];
+                v += de * de + dn * dn;
+            }
+            return Math.sqrt(v / (pts.size() - 1));
+        }
+    }
+
+    private final RapidAccuracySession rapidSession = new RapidAccuracySession();
+
+    public RapidAccuracySession getRapidSession() {
+        return rapidSession;
+    }
+
+    public Collection<double[]> getRecentWindowSnapshot() {
+        return new ArrayList<>(recentEnuWindow);
+    }
+
     public void recordSolution(double eastM, double northM, double upM) {
         if (!Double.isFinite(eastM) || !Double.isFinite(northM) || !Double.isFinite(upM)) return;
         if (recentEnuWindow.size() >= MAX_WINDOW) recentEnuWindow.pollFirst();
         recentEnuWindow.addLast(new double[]{eastM, northM, upM});
+        rapidSession.feedTrajectoryPoint(eastM, northM, upM);
     }
 
     public void clearWindow() {

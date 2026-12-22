@@ -413,6 +413,60 @@ public final class DgpsEngineAccuracyTest {
         assert Math.abs(evTapeCalib.distanceBiasM) < 0.03 && evTapeCalib.r95EmpiricalM < 0.04
                 : "Expected cm-level calibrated tape-measure accuracy, got: " + evTapeCalib.reportZh;
 
+        // 6. Scenario E: 3-Minute O -> A (2.000m) -> B -> O Rapid Accuracy Protocol End-to-End Test!
+        DgpsEngine engineRapid = new DgpsEngine();
+        engineRapid.triggerKnownOriginCalibration(0.0, 0.50, 0.0);
+        PrecisionJudge.RapidAccuracySession rapid = engineRapid.getJudge().getRapidSession();
+        // Step 1: 12s stationary at O (0.0, 0.50)
+        for (int k = 0; k < 12; k++) {
+            double t = 420100.0 + k;
+            double[] rPos = enuToEcef(0.0, 0.50, 0.0, baseEcef);
+            engineRapid.processEpochPair(
+                    synthesizePhoneEpoch(k + 1, t, baseEcef, baseEcef, 1500.0, 0.3, sats, rng, false, true, null, false),
+                    synthesizePhoneEpoch(k + 1, t + 0.015, rPos, baseEcef, -1800.0, -0.4, sats, rng, true, true, null, false));
+        }
+        String step1Msg = rapid.captureStep1Origin(engineRapid.getJudge().getRecentWindowSnapshot());
+        // Step 2: Move to A rotated 37 deg off-North at exact 2.000m chord from O!
+        double thetaRad = Math.toRadians(37.0);
+        double aE = 2.000 * Math.sin(thetaRad), aN = 0.50 + 2.000 * Math.cos(thetaRad);
+        for (int k = 12; k < 28; k++) {
+            double t = 420100.0 + k;
+            double alpha = Math.min(1.0, (k - 11) / 6.0);
+            double[] rPos = enuToEcef(aE * alpha, 0.50 + (aN - 0.50) * alpha, 0.0, baseEcef);
+            engineRapid.processEpochPair(
+                    synthesizePhoneEpoch(k + 1, t, baseEcef, baseEcef, 1500.0, 0.3, sats, rng, false, true, null, false),
+                    synthesizePhoneEpoch(k + 1, t + 0.015, rPos, baseEcef, -1800.0, -0.4, sats, rng, true, true, null, false));
+        }
+        String step2Msg = rapid.captureStep2TapePointA(engineRapid.getJudge().getRecentWindowSnapshot(), 2.000);
+        // Step 3: Drive out via waypoint B (-4.0m, 5.5m) and return to exact starting cross O (0.0, 0.50)!
+        for (int k = 28; k < 56; k++) {
+            double t = 420100.0 + k;
+            double curE, curN;
+            if (k < 38) {
+                double u = (k - 27) / 10.0;
+                curE = aE + (-4.0 - aE) * u;
+                curN = aN + (5.5 - aN) * u;
+            } else if (k < 48) {
+                double u = (k - 37) / 10.0;
+                curE = -4.0 * (1.0 - u);
+                curN = 5.5 + (0.50 - 5.5) * u;
+            } else {
+                curE = 0.0;
+                curN = 0.50;
+            }
+            double[] rPos = enuToEcef(curE, curN, 0.0, baseEcef);
+            engineRapid.processEpochPair(
+                    synthesizePhoneEpoch(k + 1, t, baseEcef, baseEcef, 1500.0, 0.3, sats, rng, false, true, null, false),
+                    synthesizePhoneEpoch(k + 1, t + 0.015, rPos, baseEcef, -1800.0, -0.4, sats, rng, true, true, null, false));
+        }
+        PrecisionJudge.RapidTestReport rapidRep = rapid.captureStep3LoopClosureAtOrigin(engineRapid.getJudge().getRecentWindowSnapshot());
+        System.out.println("  [Scenario E · 3分钟 O-A-B 快速测精法] " + step1Msg + " | " + step2Msg);
+        System.out.println("    -> 闭环归零=" + String.format(Locale.US, "%.1fcm", rapidRep.loopClosureError2dM * 100.0)
+                + " 弦长误差=" + String.format(Locale.US, "%.1fcm", rapidRep.chordAbsErrorM * 100.0)
+                + " 总评=" + rapidRep.overallGrade.titleZh);
+        assert rapidRep.chordAbsErrorM < 0.03 && rapidRep.loopClosureError2dM < 0.03
+                : "Rapid O-A-B protocol failed cm-level check: " + rapidRep.summaryZh;
+
         System.out.println("=== ALL DGPS SOLVER & PRECISION JUDGMENT ASSERTIONS PASSED ===");
     }
 
