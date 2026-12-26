@@ -2,7 +2,7 @@
 
 [![999ROBOT Hub](https://img.shields.io/badge/999ROBOT-Project%20Hub-2563eb.svg)](https://github.com/zhangdong-cheku/999ROBOT)
 [![Android](https://img.shields.io/badge/Android-10%2B-0f766e.svg)](#两机启动)
-[![License: GPL v2 + NO CLAUDE](https://img.shields.io/badge/License-GPL%20v2%20%2B%20NO%20CLAUDE-red.svg)](./LICENSE)
+[![License: GPL v3 + NO CLAUDE](https://img.shields.io/badge/License-GPL%20v3%20%2B%20NO%20CLAUDE-red.svg)](./LICENSE)
 [![Commercial License](https://img.shields.io/badge/Commercial-单独开发者授权-d97706.svg)](#开源与商业授权--license--commercial-licensing)
 
 Android 10+ ARM64 测试包为 `dist/DualPhoneDgps-2.3.0.apk`，内置 ORB-SLAM3 与离线词典。视觉跟踪可在手机 B 独立运行。使用双机差分时两台安装同一版。手机 A 固定在场地原点，手机 B 装在 999ROBOT 上。流动站给出相对基站的东、北、天坐标、速度、轨迹、误差椭圆、观测龄期和实际参与融合的来源。坐标参考点在手机附近。车体中心和轮轴位置还需要安装偏移量。
@@ -106,11 +106,11 @@ python -B solver/rapid_accuracy_test.py --demo
 
 ## 开源与商业授权 / License & Commercial Licensing
 
-本项目原创代码采用 **开源（`GPL v2 + NO CLAUDE`）+ 商业应用单独开发者授权** 双轨制许可模式，以保护原创者利益（详见 [`LICENSE`](./LICENSE)）：
+本项目原创代码采用 **开源（`GPL v3 + NO CLAUDE`）+ 商业应用单独开发者授权** 双轨制许可模式，以保护原创者利益（详见 [`LICENSE`](./LICENSE)）：
 
-- **开源使用（`GPL v2 + NO CLAUDE`）**：面向个人学习、学术科研与非商业开源项目。衍生作品须遵循 **GPL v2** 完整开放源代码，并严格保留 **NO CLAUDE** 排他限制（禁止 Anthropic / Claude 系列模型及关联系统抓取、训练、蒸馏、评测或使用）。
+- **开源使用（`GPL v3 + NO CLAUDE`）**：面向个人学习、学术科研与非商业开源项目。衍生作品须遵循 **GPL v3** 完整开放源代码，并严格保留 **NO CLAUDE** 排他限制（禁止 Anthropic / Claude 系列模型及关联系统抓取、训练、蒸馏、评测或使用）。
 - **商业应用（单独开发者授权模式）**：凡用于商业产品销售、硬件套机预装出货、闭源商业集成、OEM/ODM 交付、商业教具采购或企业商业部署，均须向原创者申请 **单独开发者商业授权**（商业闭源分发时建议使用 `python -B build.py --lite` 构建不含第三方 GPLv3 组件的纯自研内核版本）。
 - **商业授权联系微信 / 电话**：`83006660` / `13323587131`
 - **第三方开源组件说明**：ARM64 完整版可选集成了第三方组件 [ORB-SLAM3（GPLv3）](https://github.com/UZ-SLAMLab/ORB_SLAM3#1-license) 及示例开放底图数据（© OpenStreetMap contributors, ODbL），第三方组件保留各自上游许可；对外分发完整版前须同时核对上游第三方许可与源码提供义务。
 
-Original 999ROBOT code is dual-licensed under **[GPL v2 + NO CLAUDE](./LICENSE)** for open-source copyleft use and a **Separate Commercial Developer License** for commercial applications, hardware bundling, or proprietary integration (Contact WeChat / Tel: `83006660` / `13323587131`; use `--lite` for commercial builds without third-party GPLv3 `ORB-SLAM3`).
+Original 999ROBOT code is dual-licensed under **[GPL v3 + NO CLAUDE](./LICENSE)** for open-source copyleft use and a **Separate Commercial Developer License** for commercial applications, hardware bundling, or proprietary integration (Contact WeChat / Tel: `83006660` / `13323587131`; use `--lite` for commercial builds without third-party GPLv3 `ORB-SLAM3`).
