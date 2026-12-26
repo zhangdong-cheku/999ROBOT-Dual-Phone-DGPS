@@ -148,7 +148,7 @@ public final class BroadcastEphemeris {
     }
 
     private final Map<String, KeplerOrbit> orbits = new ConcurrentHashMap<>();
-    private final Map<Integer, byte[][]> gpsSubframeCache = new ConcurrentHashMap<>();
+    private final Map<Integer, GpsFrame> gpsSubframeCache = new java.util.HashMap<>();
 
     public void putOrbit(KeplerOrbit orbit) {
         orbits.put(orbitKey(orbit.constellation, orbit.svid), orbit);
@@ -166,49 +166,104 @@ public final class BroadcastEphemeris {
         return constellation + ":" + svid;
     }
 
+    private static final class GpsFrame {
+        final int firstCount;
+        final int[][] slots = new int[4][];
+        final long receivedNs = System.nanoTime();
+        GpsFrame(int firstCount) { this.firstCount = firstCount; }
+    }
+
     /**
-     * Ingest Android GnssNavigationMessage (GPS L1 C/A 40-byte parity-stripped subframes 1, 2, 3).
-     * Returns true when a complete ephemeris set is assembled for that SVID.
+     * Android GnssNavigationMessage GPS L1 C/A, 10 big-endian words of 30 bits each.
+     * Only publish one coherent, healthy frame. A satellite can change data sets
+     * between 30-second frames, even though its last orbit is still in the cache.
      */
-    public boolean ingestGpsL1CaSubframe(int svid, int subframeId, byte[] data) {
-        if (data == null || data.length < 40 || subframeId < 1 || subframeId > 3) return false;
-        byte[][] slots = gpsSubframeCache.computeIfAbsent(svid, k -> new byte[4][]);
-        slots[subframeId] = data.clone();
+    public synchronized boolean ingestGpsL1CaSubframe(int svid, int subframeId, byte[] data) {
+        if (svid < 1 || svid > 32 || subframeId < 1 || subframeId > 3) return false;
+        int[] words = unpackGpsWords(data);
+        if (words == null) return false;
+        int how = words[1];
+        int nextCount = how >>> 7; // units of 6 s, time at start of next subframe
+        if (((how >>> 2) & 7) != subframeId || nextCount >= 100800
+                || nextCount % 5 != subframeId) return false;
+        boolean alert = (how & (1 << 6)) != 0;
+        int health = (words[2] >>> 2) & 63;
+        int ura = (words[2] >>> 8) & 15;
+        if (alert || (subframeId == 1 && (health != 0 || ura == 15))) {
+            gpsSubframeCache.remove(svid);
+            orbits.remove(orbitKey(RawGnssTypes.CONSTELLATION_GPS, svid));
+            return false;
+        }
+
+        int frameStart = nextCount - subframeId;
+        GpsFrame frame = gpsSubframeCache.get(svid);
+        if (frame == null || frame.firstCount != frameStart || System.nanoTime() - frame.receivedNs > 30_000_000_000L) {
+            frame = new GpsFrame(frameStart);
+            gpsSubframeCache.put(svid, frame);
+        }
+        int[][] slots = frame.slots;
+        slots[subframeId] = words;
         if (slots[1] == null || slots[2] == null || slots[3] == null) return false;
-
-        int iode2 = uBits(slots[2], 60, 8);
-        int iode3 = uBits(slots[3], 270 - 24, 8); // word 10 start = bit 216 in 24-bit stripped payload
-        // Android GPS L1 C/A data array holds 10 words x 4 bytes (30-bit or 24-bit stripped per word):
-        // Use standard Android GnssNavigationMessage 40-byte layout (10 big-endian 32-bit words, lower 24 data bits valid)
-        KeplerOrbit parsed = decodeAndroidGps40ByteSubframes(svid, slots[1], slots[2], slots[3]);
-        if (parsed != null) {
-            putOrbit(parsed);
-            return true;
-        }
-        return iode2 == iode3 && false;
+        gpsSubframeCache.remove(svid);
+        KeplerOrbit orbit = decodeGpsOrbit(svid, slots[1], slots[2], slots[3]);
+        if (orbit == null || Math.abs(KeplerOrbit.wrapHalfWeek(frameStart * 6 - orbit.toeSec)) > 7200
+                || Math.abs(KeplerOrbit.wrapHalfWeek(frameStart * 6 - orbit.tocSec)) > 7200) return false;
+        putOrbit(orbit);
+        return true;
     }
 
-    private static int word24(byte[] sf, int wordIndex1Based) {
-        int off = (wordIndex1Based - 1) * 4;
-        int w = ((sf[off] & 0xFF) << 24)
-                | ((sf[off + 1] & 0xFF) << 16)
-                | ((sf[off + 2] & 0xFF) << 8)
-                | (sf[off + 3] & 0xFF);
-        // Android GnssNavigationMessage places the 24 parity-stripped data bits in bits [29..6] or [23..0] depending on HAL
-        // Detect via TLM preamble 0x8B (10001011b) in word 1
-        if (((w >>> 22) & 0xFF) == 0x8B) {
-            return (w >>> 6) & 0xFFFFFF;
+    // IS-GPS-200N Table 20-XIV. Each row covers [previous D29,D30, current d1..d24].
+    private static final int[] PARITY_MASKS = {
+            0x2ec7cd2, 0x1763e69, 0x2bb1f34, 0x15d8f9a, 0x1aec7cd, 0x22dea27
+    };
+
+    private static int[] unpackGpsWords(byte[] sf) {
+        if (sf == null || sf.length != 40) return null;
+        int[] words = new int[10];
+        java.nio.ByteBuffer.wrap(sf).asIntBuffer().get(words);
+        // Choose the alignment once from the TLM word. Payload words do not start with a preamble.
+        if (((words[0] >>> 22) & 255) != 0x8b) {
+            // Backward compatibility with pre-stripped, right-aligned 24-bit captures.
+            if (words[0] >>> 16 != 0x8b) return null;
+            for (int word : words) if (word >>> 24 != 0) return null;
+            return words;
         }
-        return w & 0xFFFFFF;
+        int parity = 0;
+        for (int word : words) parity |= word & 63;
+        if (parity == 0) {
+            // Some sources omit all parity bits and supply the de-inverted data directly.
+            for (int i = 0; i < words.length; i++) words[i] = (words[i] >>> 6) & 0xffffff;
+            return words;
+        }
+        // Check both raw polarity and HALs that already removed D30* inversion.
+        int[] decoded = checkGpsParity(words, true);
+        return decoded != null ? decoded : checkGpsParity(words, false);
     }
 
-    private static long bitsFromWords(byte[] sf, int startWord, int startBitIn24, int length, boolean signed) {
+    private static int[] checkGpsParity(int[] words, boolean transmittedPolarity) {
+        int[] decoded = new int[10];
+        int previous = 0; // word 10 terminates each preceding subframe with D29 = D30 = 0
+        for (int i = 0; i < words.length; i++) {
+            int data = (words[i] >>> 6) & 0xffffff;
+            if (transmittedPolarity && (previous & 1) != 0) data ^= 0xffffff;
+            int source = (previous << 24) | data;
+            int parity = 0;
+            for (int mask : PARITY_MASKS) parity = (parity << 1) | (Integer.bitCount(source & mask) & 1);
+            if ((words[i] & 63) != parity) return null;
+            previous = parity & 3;
+            if ((i == 1 || i == 9) && previous != 0) return null;
+            decoded[i] = data;
+        }
+        return decoded;
+    }
+
+    private static long bitsFromWords(int[] sf, int startWord, int startBitIn24, int length, boolean signed) {
         long val = 0;
         int remaining = length;
         int wIdx = startWord;
         int bIdx = startBitIn24; // 0 = MSB of 24-bit word
         while (remaining > 0) {
-            int w = word24(sf, wIdx);
+            int w = sf[wIdx - 1];
             int avail = 24 - bIdx;
             int take = Math.min(remaining, avail);
             int shift = avail - take;
@@ -227,23 +282,7 @@ public final class BroadcastEphemeris {
         return val;
     }
 
-    private static int uBits(byte[] buf, int bitOffset, int len) {
-        int v = 0;
-        for (int i = 0; i < len; i++) {
-            int byteIdx = (bitOffset + i) >>> 3;
-            int bitIdx = 7 - ((bitOffset + i) & 7);
-            if (byteIdx < buf.length) {
-                v = (v << 1) | ((buf[byteIdx] >>> bitIdx) & 1);
-            }
-        }
-        return v;
-    }
-
-    private static KeplerOrbit decodeAndroidGps40ByteSubframes(int svid, byte[] sf1, byte[] sf2, byte[] sf3) {
-        int pre1 = (word24(sf1, 1) >>> 16) & 0xFF;
-        int pre2 = (word24(sf2, 1) >>> 16) & 0xFF;
-        int pre3 = (word24(sf3, 1) >>> 16) & 0xFF;
-        if (pre1 != 0x8B || pre2 != 0x8B || pre3 != 0x8B) return null;
+    private static KeplerOrbit decodeGpsOrbit(int svid, int[] sf1, int[] sf2, int[] sf3) {
 
         int iode2 = (int) bitsFromWords(sf2, 3, 0, 8, false);
         int iode3 = (int) bitsFromWords(sf3, 10, 0, 8, false);
@@ -285,7 +324,8 @@ public final class BroadcastEphemeris {
         double omegaDot = bitsFromWords(sf3, 9, 0, 24, true) * Math.scalb(1.0, -43) * Math.PI;
         double idot = bitsFromWords(sf3, 10, 8, 14, true) * Math.scalb(1.0, -43) * Math.PI;
 
-        if (sqrtA < 2000.0 || sqrtA > 8000.0 || e < 0.0 || e > 0.1) return null;
+        if (sqrtA < 5000.0 || sqrtA > 5300.0 || e < 0.0 || e > 0.1
+                || toe >= 604800.0 || toc >= 604800.0) return null;
         return new KeplerOrbit(
                 RawGnssTypes.CONSTELLATION_GPS, svid, toe, toc,
                 sqrtA, e, i0, omega0, omega, m0, deltaN, idot, omegaDot,

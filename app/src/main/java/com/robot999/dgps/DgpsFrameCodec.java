@@ -70,14 +70,14 @@ public final class DgpsFrameCodec {
 
     /** Decode and verify CRC32 of a binary differential observation packet. Returns null if corrupted. */
     public static RawGnssTypes.GnssEpoch decodeBinary(byte[] packet, int length) {
-        if (packet == null || length < HEADER_BYTES + 4) return null;
+        if (packet == null || length < HEADER_BYTES + 4 || length > packet.length) return null;
         ByteBuffer b = ByteBuffer.wrap(packet, 0, length).order(ByteOrder.LITTLE_ENDIAN);
         if (b.getInt() != MAGIC) return null;
         if (b.get() != VERSION) return null;
         boolean hasLla = (b.get() & 1) != 0;
         int count = b.getShort() & 0xFFFF;
         int expectedLen = HEADER_BYTES + count * SAT_RECORD_BYTES + 4;
-        if (length < expectedLen || count > 64) return null;
+        if (length != expectedLen || count > MAX_SIGNALS_PER_MTU) return null;
 
         CRC32 crc = new CRC32();
         crc.update(packet, 0, expectedLen - 4);
@@ -91,6 +91,8 @@ public final class DgpsFrameCodec {
         double lat = b.getDouble();
         double lon = b.getDouble();
         double alt = b.getDouble();
+        if (!(tow >= 0 && tow < 604800) || (hasLla && !(Math.abs(lat) <= 90
+                && Math.abs(lon) <= 180 && Math.abs(alt) < 50000))) return null;
 
         RawGnssTypes.SignalBand[] bands = RawGnssTypes.SignalBand.values();
         List<RawGnssTypes.SatObs> list = new ArrayList<>(count);
@@ -112,7 +114,7 @@ public final class DgpsFrameCodec {
             double sx = b.getFloat();
             double sy = b.getFloat();
             double sz = b.getFloat();
-            if (bandOrd < bands.length) {
+            if (bandOrd < bands.length && constellation == bands[bandOrd].constellation) {
                 list.add(new RawGnssTypes.SatObs(
                         constellation, svid, bands[bandOrd],
                         pr, prSig, cp, cpSig, adrState, dop, cn0, el, az,
@@ -153,6 +155,6 @@ public final class DgpsFrameCodec {
               .append('}');
         }
         sb.append("]}");
-        return sb.toString();
+        return sb.toString().replace(":NaN", ":null").replace(":Infinity", ":null").replace(":-Infinity", ":null");
     }
 }

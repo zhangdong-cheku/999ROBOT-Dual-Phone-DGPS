@@ -64,22 +64,13 @@ public final class RawGnssTypes {
         }
 
         public static SignalBand classify(int constellation, double carrierFreqHz) {
-            boolean isL5Band = carrierFreqHz > 1150e6 && carrierFreqHz < 1215e6;
-            boolean isB1IBand = carrierFreqHz > 1555e6 && carrierFreqHz < 1568e6;
-            switch (constellation) {
-                case CONSTELLATION_GPS:
-                    return isL5Band ? GPS_L5 : GPS_L1;
-                case CONSTELLATION_BEIDOU:
-                    if (isL5Band) return BDS_B2A;
-                    if (isB1IBand) return BDS_B1I;
-                    return BDS_B1C;
-                case CONSTELLATION_GALILEO:
-                    return isL5Band ? GAL_E5A : GAL_E1;
-                case CONSTELLATION_QZSS:
-                    return isL5Band ? QZS_L5 : QZS_L1;
-                default:
-                    return null;
+            // Do not alias L2 to L1, E5b to E5a, or an unknown channel to a valid wavelength.
+            for (SignalBand band : values()) {
+                if (band.constellation == constellation && Math.abs(carrierFreqHz - band.frequencyHz) < 1e6) {
+                    return band;
+                }
             }
+            return null;
         }
     }
 
@@ -112,7 +103,7 @@ public final class RawGnssTypes {
         public final double carrierPhaseM;       // AccumulatedDeltaRangeMeters
         public final double carrierSigmaM;
         public final int adrState;
-        public final double dopplerRangeRateMps; // PseudorangeRateMetersPerSecond
+        public final double dopplerRangeRateMps; // NaN means unavailable for time extrapolation.
         public final double cn0DbHz;
         public final double elevationDeg;
         public final double azimuthDeg;
@@ -149,15 +140,25 @@ public final class RawGnssTypes {
             return band.label + ":" + svid;
         }
 
+        /** v1 frames carry only the rate. Mark unreliable phone rates before serialization. */
+        static final double MAX_RATE_SIGMA_MPS = 0.5;
+
+        static double checkedRateMps(double rateMps, double sigmaMps) {
+            return Math.abs(rateMps) < 10000 && sigmaMps > 0 && sigmaMps <= MAX_RATE_SIGMA_MPS
+                    ? rateMps : Double.NaN;
+        }
+
         public boolean isCarrierContinuous() {
             return (adrState & ADR_STATE_VALID) != 0
                     && (adrState & (ADR_STATE_RESET | ADR_STATE_CYCLE_SLIP)) == 0
-                    && Double.isFinite(carrierPhaseM)
-                    && Math.abs(carrierPhaseM) > 1e-6;
+                    && ((adrState & ADR_STATE_HALF_CYCLE_REPORTED) == 0 || isHalfCycleResolved())
+                    && carrierSigmaM > 0 && carrierSigmaM < 0.2
+                    && Math.abs(carrierPhaseM) > 1e-6 && Math.abs(carrierPhaseM) < 1e10;
         }
 
         public boolean isHalfCycleResolved() {
-            return (adrState & ADR_STATE_HALF_CYCLE_RESOLVED) != 0;
+            int mask = ADR_STATE_HALF_CYCLE_REPORTED | ADR_STATE_HALF_CYCLE_RESOLVED;
+            return (adrState & mask) == mask;
         }
     }
 
@@ -229,8 +230,8 @@ public final class RawGnssTypes {
         public final double velEastMps, velNorthMps, velUpMps;
         public final double[][] covEnu;          // 3x3 posterior covariance (inflated by post-fit chi2)
         public final int commonSignalCount;
-        public final int carrierLockedCount;
-        public final int dualFreqUsedCount;
+        public final int carrierLockedCount;    // distinct (constellation, satellite) with a carrier DD
+        public final int dualFreqUsedCount;     // distinct satellites with both primary and L5-class DD
         public final int tdcpUsedCount;
         public final boolean ambiguityFixedOrCalibrated;
         public final double ambiguityRatio;

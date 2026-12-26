@@ -1,122 +1,116 @@
-# 999ROBOT-Dual-Phone-DGPS · 999ROBOT 双手机 GPS/GNSS 差分高精度定位系统
+# 999ROBOT 双手机融合定位 2.3
 
 [![999ROBOT Hub](https://img.shields.io/badge/999ROBOT-Project%20Hub-2563eb.svg)](https://github.com/zhangdong-cheku/999ROBOT)
-[![Android](https://img.shields.io/badge/Platform-Android%2010%2B%20(API%2029--35)-0f766e.svg)](#一机三模手机使用流程)
-[![Positioning](https://img.shields.io/badge/GNSS-L1%2FL5%20Double--Diff%20%2B%20TDCP%20%2B%20ESKF-7c3aed.svg)](#核心算法与精度判定体系)
-[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](./LICENSE)
+[![Android](https://img.shields.io/badge/Android-10%2B-0f766e.svg)](#两机启动)
+[![License: GPL v2 + NO CLAUDE](https://img.shields.io/badge/License-GPL%20v2%20%2B%20NO%20CLAUDE-red.svg)](./LICENSE)
+[![Commercial License](https://img.shields.io/badge/Commercial-单独开发者授权-d97706.svg)](#开源与商业授权--license--commercial-licensing)
 
-**999ROBOT Dual-Phone DGPS** (`com.robot999.dgps`) is a standalone **Android 10+ (`API 29 ~ 35`)** dual-smartphone Differential GNSS (Double-Differenced Carrier-Phase + TDCP + IMU ESKF) high-precision positioning studio and real-time accuracy judgment engine built for **999ROBOT** outdoor mobile robots. Two ordinary Android 10+ smartphones install the **same ~57 KB single APK**—one placed at the yard origin as **Base Station**, one mounted on the 999ROBOT 1.5 m mast as **Rover**—streaming raw `GnssMeasurementsEvent` L1/L5 + B1I/B2a observations over zero-server Wi-Fi Hotspot UDP (`< 1.1 KB/s` at `1 Hz`).
+Android 10+ ARM64 测试包为 `dist/DualPhoneDgps-2.3.0.apk`，内置 ORB-SLAM3 与离线词典。视觉跟踪可在手机 B 独立运行。使用双机差分时两台安装同一版。手机 A 固定在场地原点，手机 B 装在 999ROBOT 上。流动站给出相对基站的东、北、天坐标、速度、轨迹、误差椭圆、观测龄期和实际参与融合的来源。坐标参考点在手机附近。车体中心和轮轴位置还需要安装偏移量。
 
-本项目面向 **Android 10 及以上（`API 29 ~ 35`）** 智能手机，无需采购千元级专用测绘 RTK 基站硬件，两部安卓手机安装**同一个超轻量 APK（约 `62 KB`）**，一台切换为 **基准站 / 室内监控台（Base）** 固定放置，另一台切换为 **机载主控大脑（Rover）** 搭载于 999ROBOT 的 1.5 米立柱顶端，通过手机热点 Wi-Fi UDP 零流量直连，实时完成双频（`GPS L1/L5`、`北斗 B1I/B1C/B2a`、`Galileo E1/E5a`）星间-站间双差载波相位、历元间载波差分（TDCP）、50 Hz 手机 IMU 融合解算与**六维实时精度评判 + 3 分钟零仪器快速测精**。
+**先看 [双机安装、标定和验收](./docs/FUSION_V2.md)。** 该版本通过自动测试和签名校验，仍需在具体手机、支架和场地上测量精度。界面中的厘米级为模型分级，不能代替独立真值。
 
-### 图文使用手册与 12 页 PPT 演示文稿
-- **16:9 图文并茂 PPT 课件**：[`docs/999ROBOT_双手机机载主控_室内外高精度定位与快速测精指南.pptx`](./docs/999ROBOT_双手机机载主控_室内外高精度定位与快速测精指南.pptx)（12 页高清架构图、室内外详细用法、测试矩阵与 3 分钟快速测精法）
-- **在线图文使用与快速测精手册**：[`docs/INDOOR_OUTDOOR_USAGE_AND_RAPID_TEST_GUIDE.md`](./docs/INDOOR_OUTDOOR_USAGE_AND_RAPID_TEST_GUIDE.md)
-- **3 分钟 O-A-B 免罗盘快速精度评定脚本**：`python -B solver/rapid_accuracy_test.py --demo`
+## 2.3 ORB-SLAM3 三维跟踪
 
----
+在 **流动站 Rover → ORB-SLAM3** 选择“单目 + IMU”或“纯视觉”。后摄朝向有远近层次的静态场景，缓慢横移制造视差。首次启动需额外约 145 MB 存储。原有地面 VIO、圆靶与 ORB-SLAM3 分别使用同一后摄。
 
-## 一、Android 10+ 软件基础架构
+- **单目 + IMU** 提供局部三维位置与水平轨迹。惯性尺度初始化后，满足可靠双差轨迹配准，或使用机型标定和实测控制点对齐，方可向融合器提供水平位置。
+- **纯视觉** 只报告相对轨迹，尺度未知。两种模式的三维地图均在本次会话结束时释放。需要保存并重载地面地图时使用下方地面 VIO。
 
-```text
-999ROBOT-Dual-Phone-DGPS/
-├── app/src/main/
-│   ├── AndroidManifest.xml                  # Android 10+ (minSdk=29, targetSdk=35), location 前台服务与多播锁声明
-│   ├── java/com/robot999/dgps/
-│   │   ├── RawGnssTypes.java                # 原始伪距/载波(ADR)/多普勒、双频信号分级与五级精度判定模型
-│   │   ├── BroadcastEphemeris.java          # GPS L1CA / 北斗开普勒广播星历解码、地球自转 Sagnac 修正与 ECEF⇄ENU 投影
-│   │   ├── DgpsFrameCodec.java              # 零分片单 MTU 二进制 UDP 差分帧编解码 (<=1408B, CRC32 校验) + JSONL 日志
-│   │   ├── DgpsEngine.java                  # 多普勒毫秒级异步时间同步 + 双频双差载波/伪距 + TDCP + 雅可比跨协方差 ESKF
-│   │   ├── PrecisionJudge.java              # 六维实时精度判定器 (R95/CEP50/V95/误差椭圆/σ0卡方膨胀/RDOP/卷尺真值核验)
-│   │   ├── AndroidGnssCollector.java        # Android 10+ GnssMeasurementsEvent (API 31+ FullTracking)、GnssStatus 与 50Hz IMU
-│   │   ├── UdpDiffLink.java                 # 免服务器 Wi-Fi 热点 / 局域网 UDP 19990 广播与点对点差分收发器
-│   │   ├── DgpsForegroundService.java       # Android 10~15 合规前台定位服务 + Partial WakeLock 防芯片省电占空比断流
-│   │   ├── RadarPlotView.java               # 2D 东北天 (ENU) 实时轨迹与 95% 置信误差椭圆雷达图
-│   │   └── MainActivity.java                # 单屏三合一工程界面：[1. 硬件体检] / [2. 基准站 Base] / [3. 流动站 Rover]
-├── tests/
-│   └── DgpsEngineAccuracyTest.java          # 构建期强制执行的 Java 轨道物理仿真与 4 场景精度门禁测试
-├── solver/
-│   └── evaluate_dgps_accuracy.py            # Python 离线实测 .jsonl 日志回放与 20×80 历元蒙特卡洛精度评测工具
-├── build.py / build.cmd                     # 零 Gradle 纯本地 JDK17 + Android SDK 一键测试、编译、签名与校验脚本
-└── LICENSE                                  # MIT + NO CLAUDE License (MITNC-1.0)
-```
+[操作、日志与验收](./docs/ORB_SLAM3.md) · [相机和 IMU 标定](./docs/ORB_CALIBRATION.md) · [上游与许可](https://github.com/UZ-SLAMLab/ORB_SLAM3#1-license)
 
-### Android 10+ 关键系统适配要点
-1. **强制关闭芯片省电占空比（Continuous Carrier Phase）**：
-   - `Android 12+ (API 31+)` 自动启用 `GnssMeasurementRequest.Builder().setFullTracking(true)`；
-   - `Android 10 ~ 11 (API 29 ~ 30)` 兼容 `Handler` 回调并在 `[1. 硬件体检]` 页提供一键跳转系统「开发者选项 → **强制进行全面 GNSS 测量**」引导；
-   - 配合 `FOREGROUND_SERVICE_TYPE_LOCATION` 前台常驻服务与 `PARTIAL_WAKE_LOCK`，防止基准站手机静置息屏时载波周跳。
-2. **连续时钟锚定（防 `FullBiasNanos` 跳变）**：按 `HardwareClockDiscontinuityCount` 锁死首历元 `FullBiasNanos_0`，后续历元纯靠硬件连续计数器 `TimeNanos` 递推并统一对齐北斗 `14 s` 闰秒至 GPST。
-3. **异步双手机多普勒毫秒级时间对齐**：两台手机独立采样存在 `10 ~ 80 ms` 异步偏差 $\Delta t$，利用多普勒距离变化率 $\tilde{\Phi}_b(t_r) = \Phi_b(t_b) + \dot{\rho}_b \cdot \Delta t$ 对齐至同一时刻（$|\Delta t| \le 50\text{ ms}$ 时外推残差 `< 1.5 mm`）。
+## 2.2 无 GPS 和圆靶的地面视觉惯性定位
 
----
+[安装、论文、实现和验收](./docs/VIO_GUIDE.md) · [视觉特征及实拍纹理回放](./docs/VIO_FEATURES.md) · [惯性传播](./docs/VIO_IMU.md) · [关键帧与重定位](./docs/VIO_SLAM.md) · [日志评测](./docs/VIO_EVALUATION.md)
 
-## 二、如何判断定位精度？（实时自评判 + 实地真值核验）
+1. 将手机 B 刚性安装，后摄朝下，实际量取镜头到近似水平地面的垂直高度。打开“流动站 Rover”→“新建视觉地图”，以毫米输入实测高度。授权相机，静止一秒。无需先开启 GPS。
+2. 在纹理丰富的地面慢行。应用跟踪局部 X、Y、偏航，保存地面特征关键帧，回到旧区域时检查回环。画面变差仅允许最多 0.32 秒短时惯推，之后须重新匹配。地图保存在应用私有目录，不保存相机照片。
+3. 选“加载重定位”→“只定位”或“继续建图”。先将相机放回拍过的区域。按“标尺起点”和“标尺终点”核验独立已知长度。换场地、换机位、改高度后重新建图。
+4. 局部地图的初始 X 向右、Y 向前。用“对齐场地”输入实测控制点和真北方位，或让程序配准满足条件的双差轨迹，再叠加到实测底图。未配准时不输出虚构的经纬度。
 
-在没有万元级激光跟踪仪或测绘 RTK 真值基准的现场，本软件通过 **「实时内部统计自评判」+「实地物理真值闭环核验」** 双重机制科学判定定位精度（详见 `PrecisionJudge.java`）：
+适用于固定高度、平地和低速小车。该模式采用二维地面特征 SLAM，无法凭空辨别无纹理、同花纹或完全变化的场地。三维跟踪请切换到 ORB-SLAM3。公开实拍地面纹理与模拟运动的组合回放已通过，真机精度和吞吐量有待现场验证。
 
-### 1. 手机端实时六维精度自评判指标
-- **水平 95% 置信半径 `R95`（2DRMS）与中位误差 `CEP50`**：对东北方向 $2 \times 2$ 后验协方差矩阵做精确特征值分解，实时给出误差椭圆长半轴 $a_{95}$、短半轴 $b_{95}$ 与方位角，并在雷达图上按比例实时绘制 **95% 误差椭圆**。
-- **验后单位权方差因子 $\hat{\sigma}_0 = \sqrt{\mathbf{v}^T R^{-1} \mathbf{v} / \text{dof}}$ 动态膨胀保护**：当树荫、墙面反射导致伪距/载波残差增大时，自动按 $\max(1, \hat{\sigma}_0)$ 放大输出误差半径，**绝不虚报乐观精度**。
-- **双差相对几何精度因子（`HDOP` / `VDOP` / `RDOP`）**、**共视双频连续载波锁星数**、**差分龄期（Age of Diff）** 与 **滚动窗口静态抖动 RMS**。
+## 高清地图与观测可靠性
 
-### 2. 五级精度自动分级标准（`PrecisionGrade`）
+[逐项论文、工程实现与测试对照](./docs/RESEARCH_AND_MAPS.md)覆盖原始 GNSS、惯性、地磁、差压、视觉、UWB、Wi-Fi RTT、蓝牙、声学及系统位置。改动聚焦异常观测识别和降权。正常轨迹上有些指标略有退化，具体见下表和故障注入记录。
 
-| 等级 | 界面状态徽章 | 判定门限（需同时满足） | 适用机器人任务 |
-|---|---|---|---|
-| **Level 5** | `厘米级高精解 (CM)` | `R95 <= 12 cm`、连续载波共视 $\ge 5$、已完成原点标定或整周比值检验 $\ge 3.0$、$\hat{\sigma}_0 \le 2.2$ | 充电桩精准返航对接、窄道循迹、精细割草/巡检 |
-| **Level 4** | `分米级载波解 (DM)` | `R95 <= 35 cm`、连续载波共视 $\ge 4$、$\hat{\sigma}_0 \le 2.8$ | 园区/庭院自主航点导航、路径重访 |
-| **Level 3** | `亚米级平滑解 (Sub-m)` | `R95 <= 90 cm`、连续载波共视 $\ge 3$ | 开阔草坪粗导航、冷启动收敛阶段 |
-| **Level 2** | `米级伪距差分 (DGPS)` | `R95 <= 250 cm`、共视信号 $\ge 4$ | 单频旧手机或断续遮挡降级导航 |
-| **Level 1** | `粗略/收敛中 (Coarse)` | 共视 `< 4` 或 `R95 > 2.5 m` 或 `HDOP > 8.0` | 暂停自动导航，提示等待搜星或移出遮挡 |
+| 在流动站选择 | 用途 |
+|---|---|
+| 高清地图 ▾ → 室内示例 | 预览 4096 × 3072 的 1 cm/像素虚拟场地，双指缩放，拖动平移 |
+| 高清地图 ▾ → 杭州西湖 | 预览[内置西湖东岸开放地图](./maps/Hangzhou-OSM-demo.zip)，640 × 640 m，数据来自 [© OpenStreetMap contributors，ODbL](https://www.openstreetmap.org/copyright) |
+| 导入 ZIP | 导入[室内楼层图或室外正射图](./docs/MAP_PACK.md)。图纸倾斜或比例未知时先做[控制点标定](./docs/MAP_CONTROL_POINTS.md) |
+| 开放地图 | 确认基站 WGS84 经度、纬度后查看 [OpenStreetMap](https://www.openstreetmap.org/copyright)。需要离线使用时可[下载开放矢量地图](./docs/OPEN_MAP.md)制图 |
+| 路线约束 | 仅在已测地图、方向、原点和路线一致时开启。过路口、平行通道歧义和观测失效时暂停。蓝色为原始融合，绿色为地图修正，支持[同点日志对照](./docs/MAP_EVALUATION.md) |
 
-### 3. 零仪器实地真值核验方法（App 内置 `[标尺精度核验]` 按钮）
-1. **卷尺静态/推移真值法**：先将流动站紧靠基准站已知起点（如正北 `0.500 m`）点一次 **`[原点3s标定]`**，随后沿地面卷尺推至 `2.000 m`（或 `5.000 m`、`10.000 m`）刻度处，点击 **`[标尺精度核验]`** 输入 `2.000`，App 立即统计滚动窗口输出**实测均值、绝对偏差（Bias）、RMSE、P50、P95 与静态抖动**。
-2. **闭环归零误差检验法（Loop-Closure Test）**：小车从起点 `(0, 0)` 出发在庭院行驶任意大圈后精确停回起点标记处，点击 **`[标尺精度核验]`** 输入 `0.000`，直接检验全程累积漂移与归零残差。
+在线底图按可见区域请求瓦片，服务方可推断大致位置。公开道路默认只显示。**图片每像素 1 cm 不代表机器人误差 1 cm**。模拟视觉观测配合正确地图时，88 个配对点的二维 RMSE 从 8.82 cm 降至 3.45 cm。将同一路线错放 22 cm 后，误差增至 19.09 cm。现场应先用独立检查点验证。
 
----
+## 两机启动
 
-## 三、算法仿真与蒙特卡洛精度评测结果
+1. 两机连接同一个可信局域网。进入“硬件体检”并启动，检查数据是否持续更新。切换角色会终止旧会话。
+2. A 选“基准站 Base”，固定后启动。B 选“流动站 Rover”，启动并确认收到基站。需要限制广播时在 A 上指定 B 的 IPv4，在 B 上指定 A 的 IPv4。
+3. 室外有共视连续载波时，在 B 点“已知起点”，按实测填写东、北、天偏移（米）。两机保持静止，等 3 个有效历元。标定中断或移动基站后需重做。
+4. 室内可在 A 上显示圆靶，在 B 上打开“视觉辅助”并用已知距离定标。无线辅助需要两端打开并授权。声学实验每轮单独启动。只有距离时无法解出完整方位。
+5. 测精请在标定之外选独立点，使用 B 的“3分钟快测”或“录日志”。超过 6 秒没有完整位置观测时停止输出推算坐标。系统位置可用时仍可能维持粗定位。
 
-每次执行 `python -B build.py` 与 `python solver/evaluate_dgps_accuracy.py --self-test` 均会自动运行包含 **11 颗 GPS+北斗双频运动卫星、35 ms 双机采样异步偏差、非整周手机硬件相位偏置、L1/L5 码多路径噪声及周跳冲击** 的定量基准测试：
+## 动态选择观测
 
-| 测试场景 | 2D-RMSE | CEP50 (中位) | R95 (95%分位) | 3D / 高程误差 | 精度等级判定 |
-|---|---|---|---|---|---|
-| **Baseline 1 · 单手机无差分伪距单点定位 (SPP)** | `201.7 cm` | `182.1 cm` | `332.6 cm` | `3D: 2510.0 cm` | `Level 1 · 粗略单点` |
-| **Baseline 2 · 双手机单历元纯伪距差分 (无载波)** | `205.9 cm` | `167.1 cm` | `349.5 cm` | `3D: 575.3 cm` | `Level 2 · 米级伪距差分` |
-| **Scenario B · 双频 L1+L5 无标定冷启动浮点载波 + TDCP** | **`25.1 cm`** | **`22.5 cm`** | **`36.6 cm`** | `3D: 51.3 cm` | **`Level 3/4 · 分米~亚米级`** |
-| **Scenario A · 双频 L1+L5 + 999ROBOT 原点 3s 标定 (50m×25m 8字运动)** | **`0.8 cm`** | **`0.7 cm`** | **`1.2 cm`** | `3D: 1.9 cm` | **`Level 5 · 厘米级高精解`** |
-| **Scenario C · 庭院 12.5 m 墙面多路径反射 + 3 星并发周跳冲击** | **`0.7 cm`** | **`0.6 cm`** | **`1.2 cm`** | `3D: 1.8 cm` | **`Level 5 · 厘米级高精解`** |
-| **Scenario D2 · 原点标定后推至 `2.000 m` 卷尺刻度真值核验** | **`1.3 cm`** | **`0.6 cm`** | **`2.7 cm`** | `偏差: +0.6 cm` | **`Level 5 · 厘米级高精解`** |
-| **Monte-Carlo (20组×80历元=1200样本) · 冷启动载波平滑** | **`33.3 cm`** | **`25.7 cm`** | **`57.6 cm`** | `高程: 65.0 cm` | **`Level 3 · 亚米级平滑解`** |
-| **Monte-Carlo (20组×80历元=1200样本) · 原点 3s 标定双频载波** | **`2.5 cm`** | **`2.1 cm`** | **`4.4 cm`** | `高程: 5.2 cm` | **`Level 5 · 厘米级高精解`** |
+| 来源 | 进入计算的条件 | 不可用时的行为 |
+|---|---|---|
+| 双机原始 GNSS | 同星同频配对，按 GPS 周内时对齐，用基站多普勒补偿。支持 GPS L1/L5、北斗 B1I/B1C/B2a、Galileo E1/E5a、QZSS L1/L5 | 载波不连续时剔除相位，几何退化或时钟断裂时重置相关状态 |
+| 系统 GPS 或网络位置 | 两端均有新鲜位置且精度字段有效，优先 GPS。将短基线投到本地 ENU | 只作粗定位，缺高度时显示 `--` |
+| 姿态、IMU、地速 | 优先旋转向量和线加速度。允许重力、磁力计和原始加速度替代。地磁模型修正磁偏角，缺参考时标记磁北 | 无可靠姿态时暂停 ENU 加速度积分。仅在低振动且有低速证据时施加零速约束 |
+| 气压 | 先用已知起点或可信差分高度建立参考，消除初始偏置 | 失去基站气压时降低单机气压权重，参考过期后停用 |
+| ORB-SLAM3 | 后摄，惯性模式要求加计、陀螺及统一时间戳。已配准的米制水平位置可用于融合 | 纯视觉仅相对定位。失跟或坐标修订后清除旧配准 |
+| 地面 VIO | 后摄 YUV、与 IMU 同时基的时间戳、加计和陀螺、实测安装高度 | 独立建图与重定位。失跟时停止新增关键帧。与圆靶模式择一使用 |
+| 摄像头与屏幕 | 检测基站同心圆，结合成像尺度、姿态与视线计算相对坐标 | 无可靠视线时仅作斜距，畸变、强倾斜或识别不稳定时跳过 |
+| 系统测距 | 两台 Android 16+ 手机协商 UWB、蓝牙信道探测、Wi-Fi NAN RTT、蓝牙 RSSI 等可用技术。UWB 高置信双角度与同步姿态可提供方向 | 协商失败时其他可用源继续。旧系统使用单独的 Aware RTT 与 BLE 通道 |
+| 近距无线与声学 | Wi-Fi Aware + RTT 直测、BLE RSSI 粗估、前台双向短音测距 | 仅有距离时沿已有基线修正。强观测活跃时抑制 RSSI，声学仅用于静止近距实验 |
 
-> **真实户外手机天线边界说明**：实车户外受手机内置线极化 PIFA 天线相位中心抖动（PCV）与地面微多路径影响，建议在车端 `1.5 m` 立柱顶部手机下方垫一片 **`Ø12 ~ 15 cm` 圆形铝板/覆铜板（简易金属接地板）**。在该配置下，开阔天空配合原点 3 秒标定的实测预期水平精度（R95）约为 **`3 ~ 15 cm`**，树荫/建筑半遮挡庭院约为 **`15 ~ 40 cm`**。
+设备清单是本机能力，活跃来源反映近期进入解算的观测。每个来源独立检查时间戳、范围、质量和残差。系统位置和原始差分存在相关性，优质观测存在时暂停粗位置更新。相机、麦克风须主动开启。未经实测请勿按界面等级直接放行无人行驶或自动对接。
 
----
+## 解算与验证
 
-## 四、一机三模手机使用流程
+- `DgpsEngine.java` 维护相对位置、速度及各信号的浮点相位偏置。按连续性和几何条件应用双差伪距、载波、TDCP 及已知起点约束。GPS L1 C/A 广播星历解码有效时使用轨道计算视线，其余依赖有效卫星方位和仰角。
+- `FusionEngine.java` 使用六状态松耦合 EKF。卫星解独立更新，惯导只在融合层传播。延迟位置按测量时间回推，距离使用球面径向雅可比。单独的距离、气压、速度不能刷新完整位置的有效期。
+- `PrecisionJudge.java` 和 `RadarPlotView.java` 分别负责误差分析和实时显示。水平 2DRMS 为 `2√(Pee+Pnn)`，95% 椭圆半轴取水平协方差主轴标准差的 2.4477 倍。实测 P95 则需由独立真值和误差样本计算。
 
-1. 将编译生成的 `dist/DualPhoneDgps-1.0.0.apk` 安装到两台 **Android 10+** 手机上。
-2. 先在两台手机打开顶部 **`[1. 硬件体检]`** 标签页并点启动，确认显示 **双频 L5/B2a > 0 且连续载波 ADR >= 4**（若周跳频繁，点按钮跳入系统「开发者选项」开启 **强制进行全面 GNSS 测量**）。
-3. **手机 A（基准站）**：开启个人 Wi-Fi 热点，固定在户外开阔原点支架上，切到 **`[2. 基准站 Base]`** 保持运行。
-4. **手机 B（车端流动站）**：连接手机 A 的 Wi-Fi 热点，固定在 999ROBOT 立柱顶端，切到 **`[3. 流动站 Rover]`** 启动；发车前点击 **`[原点3s标定]`** 输入初始相对偏移（如 `0,0.50,0` 米），3 秒变绿（`厘米级高精解`）后即可发车并用 **`[标尺精度核验]`** 实地检验精度。
+| 固定随机种子的仿真场景 | 样本 | 水平 RMSE | 水平误差 P95 |
+|---|---:|---:|---:|
+| 双频差分内核，冷启动，无已知点 | 120 | 25.1 cm | 37.5 cm |
+| 双频差分内核，已知点标定 | 117 | 0.8 cm | 1.2 cm |
+| 双机卫星 + 惯导联合移动仿真，已知点标定，途中漏 1 帧 | 880 | 3.8 cm | 6.9 cm |
 
----
+各行轨迹和采样频率不同，不能直接相减来衡量融合收益。联合仿真采用基站二进制编解码、35 ms 双机异步、60 ms 接收延迟、1 Hz GNSS、50 Hz 带偏差和噪声的 ENU 加速度，在第 4 至 92 秒按 10 Hz 对比真值。漏帧段峰值 10.6 cm。后续 8 秒长中断单独验证推算过期和冷恢复。该轨迹没有模拟真实天线、姿态估计、无线或光学通道的全部误差。屏幕和日志约 4 Hz 更新。
 
-## 五、独立构建与离线精度回放
+## Windows 构建与日志评估
 
-需要 Windows + Python 3.10+ + JDK 17 + Android SDK（支持环境变量 `JAVA_HOME`、`ANDROID_HOME` 或本机工具链）：
+默认 ARM64 版另需 Android SDK 中的 NDK 28.2.13676358 和 CMake 3.22.1，首次构建会下载约 1 GB 依赖。使用 `python -B build.py --lite` 可构建不带 ORB-SLAM3 的通用轻量版。沿用本地无 Gradle 工具链，使用 Python 3.10+、JDK 17、SDK Platform 36、Build Tools 35.0.0。可设置 `JAVA_HOME` 和 `ANDROID_HOME`。应用包名 `com.robot999.dgps`，最低 API 29，目标 API 35。构建脚本使用本地调试签名，适于测试安装。
 
 ```powershell
-# 1. 运行 Java 4 场景精度门禁单测并一键编译签名生成 dist/DualPhoneDgps-1.0.0.apk
 python -B build.py
-
-# 2. 运行 Python 20 轮蒙特卡洛统计精度评测（或回放手机实测录制的 dgps_*.jsonl 日志）
+python -B solver/evaluate_orb_log.py --self-test
+python -B solver/evaluate_vio_log.py --self-test
+python -B solver/evaluate_fusion_log.py --self-test
+python -B solver/evaluate_fusion_log.py rover.jsonl --true-enu=0,2,0 --start 10 --end 40
+python -B solver/evaluate_fusion_log.py rover.jsonl --true-dist 2 --start 10 --end 40
 python -B solver/evaluate_dgps_accuracy.py --self-test
-python -B solver/evaluate_dgps_accuracy.py dgps_1734880000.jsonl --true-dist 2.000
+python -B solver/rapid_accuracy_test.py --demo
 ```
 
-## License
+`evaluate_fusion_log.py` 分析手机的实际融合输出。原有 `evaluate_dgps_accuracy.py` 保留独立 Python 参考算法，`rapid_accuracy_test.py` 提供卷尺与闭环几何计算。演示数据不能用作设备验收。
 
-Released under the [MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE).
+## 资料
+
+- [2.2 现场操作与验证手册](./docs/FUSION_V2.md) · [传感器研究与地图](./docs/RESEARCH_AND_MAPS.md)
+- [历史室内外方案和快测图解](./docs/INDOOR_OUTDOOR_USAGE_AND_RAPID_TEST_GUIDE.md) 与 [原 12 页课件](./docs/999ROBOT_双手机机载主控_室内外高精度定位与快速测精指南.pptx) 涉及规划中的轮速计和控车方案。双机操作见 2.2 手册，2.3 新增功能见 [ORB-SLAM3 指南](./docs/ORB_SLAM3.md)。
+- [Android 双机测距](https://developer.android.com/develop/connectivity/ranging) · [角度与时间戳定义](https://developer.android.com/reference/android/ranging/RangingData) · [Wi-Fi Aware 对端测距](https://developer.android.com/develop/connectivity/wifi/wifi-aware#ranging) · [GNSS 导航报文格式](https://developer.android.com/reference/android/location/GnssNavigationMessage)
+
+## 开源与商业授权 / License & Commercial Licensing
+
+本项目原创代码采用 **开源（`GPL v2 + NO CLAUDE`）+ 商业应用单独开发者授权** 双轨制许可模式，以保护原创者利益（详见 [`LICENSE`](./LICENSE)）：
+
+- **开源使用（`GPL v2 + NO CLAUDE`）**：面向个人学习、学术科研与非商业开源项目。衍生作品须遵循 **GPL v2** 完整开放源代码，并严格保留 **NO CLAUDE** 排他限制（禁止 Anthropic / Claude 系列模型及关联系统抓取、训练、蒸馏、评测或使用）。
+- **商业应用（单独开发者授权模式）**：凡用于商业产品销售、硬件套机预装出货、闭源商业集成、OEM/ODM 交付、商业教具采购或企业商业部署，均须向原创者申请 **单独开发者商业授权**（商业闭源分发时建议使用 `python -B build.py --lite` 构建不含第三方 GPLv3 组件的纯自研内核版本）。
+- **商业授权联系微信 / 电话**：`83006660` / `13323587131`
+- **第三方开源组件说明**：ARM64 完整版可选集成了第三方组件 [ORB-SLAM3（GPLv3）](https://github.com/UZ-SLAMLab/ORB_SLAM3#1-license) 及示例开放底图数据（© OpenStreetMap contributors, ODbL），第三方组件保留各自上游许可；对外分发完整版前须同时核对上游第三方许可与源码提供义务。
+
+Original 999ROBOT code is dual-licensed under **[GPL v2 + NO CLAUDE](./LICENSE)** for open-source copyleft use and a **Separate Commercial Developer License** for commercial applications, hardware bundling, or proprietary integration (Contact WeChat / Tel: `83006660` / `13323587131`; use `--lite` for commercial builds without third-party GPLv3 `ORB-SLAM3`).

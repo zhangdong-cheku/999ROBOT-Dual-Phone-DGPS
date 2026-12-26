@@ -6,6 +6,7 @@ import android.net.wifi.WifiManager;
 import android.os.*;
 import java.net.*;
 import java.util.*;
+import java.util.concurrent.*;
 
 /**
  * Zero-Server Wi-Fi Hotspot / LAN UDP Differential Link (Base <-> Rover, default port 19990).
@@ -21,6 +22,8 @@ public final class UdpDiffLink {
 
     public interface RoverPacketListener {
         void onBaseEpochReceived(RawGnssTypes.GnssEpoch baseEpoch, String senderIp, long rxCount, int bytesLen);
+        void onAuxReceived(AuxFrame aux, String senderIp, long receivedNs);
+        void onLinkError(String detail);
     }
 
     private final Context context;
@@ -29,7 +32,9 @@ public final class UdpDiffLink {
 
     private volatile boolean active = false;
     private volatile String unicastTargetIp = "";
-    private DatagramSocket socket;
+    private volatile DatagramSocket socket;
+    private volatile int generation;
+    private ExecutorService tx;
     private Thread rxThread;
     private WifiManager.MulticastLock multicastLock;
     private volatile long txPacketCount = 0;
@@ -55,6 +60,8 @@ public final class UdpDiffLink {
     public synchronized void start() {
         if (active) return;
         active = true;
+        final int id = ++generation;
+        tx = Executors.newSingleThreadExecutor();
         txPacketCount = 0;
         rxPacketCount = 0;
 
@@ -67,13 +74,15 @@ public final class UdpDiffLink {
             }
         } catch (Throwable ignored) {}
 
-        rxThread = new Thread(this::receiveLoop, "dgps-udp-rx");
+        rxThread = new Thread(() -> receiveLoop(id), "dgps-udp-rx");
         rxThread.setDaemon(true);
         rxThread.start();
     }
 
     public synchronized void stop() {
         active = false;
+        generation++;
+        if (tx != null) { tx.shutdownNow(); tx = null; }
         if (socket != null) {
             try { socket.close(); } catch (Throwable ignored) {}
             socket = null;
@@ -86,12 +95,19 @@ public final class UdpDiffLink {
     /** Send a Base Station epoch asynchronously on a lightweight worker thread. */
     public void broadcastBaseEpoch(RawGnssTypes.GnssEpoch epoch) {
         if (!active || epoch == null) return;
-        final byte[] payload = DgpsFrameCodec.encodeBinary(epoch);
-        new Thread(() -> {
+        send(DgpsFrameCodec.encodeBinary(epoch));
+    }
+
+    void broadcastAux(AuxFrame aux) { send(aux.encode()); }
+
+    private synchronized void send(byte[] payload) {
+        if (!active || tx == null) return;
+        final int id = generation;
+        tx.execute(() -> {
             DatagramSocket s = socket;
-            if (s == null || s.isClosed()) return;
-            Set<InetAddress> targets = collectBroadcastAddresses();
+            if (id != generation || s == null || s.isClosed()) return;
             String customIp = unicastTargetIp;
+            Set<InetAddress> targets = customIp.isEmpty() ? collectBroadcastAddresses() : new LinkedHashSet<>();
             if (!customIp.isEmpty()) {
                 try { targets.add(InetAddress.getByName(customIp)); } catch (Throwable ignored) {}
             }
@@ -104,36 +120,45 @@ public final class UdpDiffLink {
                 } catch (Throwable ignored) {}
             }
             if (sentAny) txPacketCount++;
-        }, "dgps-udp-tx").start();
+            else mainHandler.post(() -> { if (generation == id) listener.onLinkError("发送失败，请检查 IP 和网络"); });
+        });
     }
 
-    private void receiveLoop() {
-        try {
-            DatagramSocket s = new DatagramSocket(null);
+    private void receiveLoop(int id) {
+        try (DatagramSocket s = new DatagramSocket(null)) {
             s.setReuseAddress(true);
             s.setBroadcast(true);
             s.bind(new InetSocketAddress(DEFAULT_PORT));
-            socket = s;
+            synchronized (this) {
+                if (id != generation) return;
+                socket = s;
+            }
 
             byte[] buf = new byte[4096];
             Set<String> localIps = getLocalIpv4Set();
 
-            while (active && !s.isClosed()) {
+            while (active && generation == id && !s.isClosed()) {
                 DatagramPacket pkt = new DatagramPacket(buf, buf.length);
                 s.receive(pkt);
                 String sender = pkt.getAddress() != null ? pkt.getAddress().getHostAddress() : "";
                 // Ignore self-echoed broadcast frames when running in Base mode
-                if (localIps.contains(sender) && unicastTargetIp.isEmpty()) continue;
+                if (localIps.contains(sender)) continue;
+                long received = SystemClock.elapsedRealtimeNanos();
+                AuxFrame aux = AuxFrame.decode(buf, pkt.getLength());
+                if (aux != null) {
+                    mainHandler.post(() -> { if (generation == id) listener.onAuxReceived(aux, sender, received); });
+                    continue;
+                }
 
                 RawGnssTypes.GnssEpoch decoded = DgpsFrameCodec.decodeBinary(pkt.getData(), pkt.getLength());
                 if (decoded != null) {
                     long count = ++rxPacketCount;
                     int len = pkt.getLength();
-                    mainHandler.post(() -> listener.onBaseEpochReceived(decoded, sender, count, len));
+                    mainHandler.post(() -> { if (generation == id) listener.onBaseEpochReceived(decoded, sender, count, len); });
                 }
             }
-        } catch (Throwable ignored) {
-            // Socket closed cleanly on stop()
+        } catch (Exception ex) {
+            mainHandler.post(() -> { if (generation == id) listener.onLinkError("UDP 异常 " + ex.getMessage()); });
         }
     }
 

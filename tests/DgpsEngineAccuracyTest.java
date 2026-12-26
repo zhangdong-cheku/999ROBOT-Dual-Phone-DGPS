@@ -8,12 +8,12 @@ import java.util.*;
  */
 public final class DgpsEngineAccuracyTest {
 
-    private static final double REF_LAT = 39.9847;
-    private static final double REF_LON = 116.3184;
-    private static final double REF_ALT = 50.0;
+    static final double REF_LAT = 39.9847;
+    static final double REF_LON = 116.3184;
+    static final double REF_ALT = 50.0;
 
     /** Simulated MEO satellite moving at orbital velocity around Earth. */
-    private static final class SimSat {
+    static final class SimSat {
         final int constellation;
         final int svid;
         final double az0Rad, el0Rad;
@@ -60,7 +60,7 @@ public final class DgpsEngineAccuracyTest {
         }
     }
 
-    private static double[] enuToEcef(double dE, double dN, double dU, double[] baseEcef) {
+    static double[] enuToEcef(double dE, double dN, double dU, double[] baseEcef) {
         double lat = Math.toRadians(REF_LAT), lon = Math.toRadians(REF_LON);
         double sinLat = Math.sin(lat), cosLat = Math.cos(lat);
         double sinLon = Math.sin(lon), cosLon = Math.cos(lon);
@@ -70,7 +70,7 @@ public final class DgpsEngineAccuracyTest {
         return new double[]{baseEcef[0] + dx, baseEcef[1] + dy, baseEcef[2] + dz};
     }
 
-    private static List<SimSat> buildRealisticSkyConstellation(Random rng) {
+    static List<SimSat> buildRealisticSkyConstellation(Random rng) {
         // 6 GPS + 5 BeiDou well-distributed sky geometry (elevations 22..78 deg)
         double[][] specs = {
                 {RawGnssTypes.CONSTELLATION_GPS, 3,  25, 74,  0.4,  0.1, 20400e3, -180.0, 2.8, 1},
@@ -96,7 +96,7 @@ public final class DgpsEngineAccuracyTest {
         return list;
     }
 
-    private static RawGnssTypes.GnssEpoch synthesizePhoneEpoch(
+    static RawGnssTypes.GnssEpoch synthesizePhoneEpoch(
             long seq, double towSec, double[] phoneEcef, double[] baseRefEcef,
             double rxClockBiasMeters, double rxClockDriftMps,
             List<SimSat> sats, Random rng, boolean isRover,

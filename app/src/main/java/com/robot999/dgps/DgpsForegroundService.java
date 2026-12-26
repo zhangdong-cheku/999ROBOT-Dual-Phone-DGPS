@@ -45,14 +45,14 @@ public final class DgpsForegroundService extends Service {
 
         Notification notif = new Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle("999ROBOT 双手机差分定位")
-                .setContentText(mode + " · 已锁定连续载波防休眠")
+                .setContentText(mode + " · 多源观测采集中")
                 .setSmallIcon(R.drawable.ic_satellite)
                 .setContentIntent(pi)
                 .setOngoing(true)
                 .build();
 
         startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION);
-        return START_STICKY;
+        return START_NOT_STICKY;
     }
 
     @Override

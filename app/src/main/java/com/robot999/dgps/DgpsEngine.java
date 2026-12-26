@@ -6,7 +6,7 @@ import java.util.*;
  * Dual-Smartphone Raw GNSS High-Precision Positioning Engine (Android 10+).
  *
  * Architecture:
- * 1. Asynchronous Base-to-Rover Doppler range-rate time alignment (sub-mm residual for |dt| <= 50 ms)
+ * 1. Asynchronous Base-to-Rover Doppler range-rate time alignment with age-dependent variance
  * 2. Multi-constellation, multi-frequency (GPS L1/L5, BDS B1I/B1C/B2a, GAL E1/E5a) Double-Differencing
  * 3. Time-Differenced Carrier Phase (TDCP) velocity & relative displacement constraint (ambiguity-free!)
  * 4. Tightly-coupled Extended Kalman Filter storing [dE, dN, dU, vE, vN, vU, B_1 ... B_M] where B_s are
@@ -18,17 +18,19 @@ public final class DgpsEngine {
 
     private static final double MIN_ELEVATION_DEG = 15.0;
     private static final double MIN_CN0_DBHZ = 22.0;
-    private static final double MAX_DIFF_AGE_SEC = 2.0;
+    private static final double MAX_DIFF_AGE_SEC = 0.65;
+    private static final double MAX_CONTINUITY_SEC = 2.5;
 
-    // Default geographic reference (Beijing / mid-latitude fallback if phone approx LLA not yet populated)
-    private double refLatDeg = 39.9847;
-    private double refLonDeg = 116.3184;
-    private double refAltM = 50.0;
+    // Use ECEF only after one receiver supplies a valid geographic reference.
+    private double refLatDeg, refLonDeg, refAltM;
     private boolean hasRefLla = false;
 
     // Core 6-DOF kinematic state [E, N, U, vE, vN, vU] + dynamic per-signal SD phase bias states B_s
     private boolean initialized = false;
     private double lastTowSec = Double.NaN;
+    private double lastBaseTowSec = Double.NaN;
+    private int lastBaseClock, lastRoverClock;
+    private double imuPredictionSec;
     private final List<String> biasKeys = new ArrayList<>(); // index i -> state index (6 + i)
     private double[] x = new double[6];
     private double[][] P = new double[6][6];
@@ -36,7 +38,8 @@ public final class DgpsEngine {
     // Previous synchronized observations for ambiguity-free TDCP delta-position constraint
     private double prevSyncTowSec = Double.NaN;
     private double[] prevPosEnu = null;
-    private final Map<String, Double> prevSingleDiffCarrier = new HashMap<>();
+    private final Map<String, Double> prevSingleDiffCarrier = new HashMap<>(); // SD + previous LOS dot previous position
+    private final Map<String, MatchedPair> previousSignals = new HashMap<>();
 
     // Known-origin calibration status (e.g. 999ROBOT starting dock / visual origin marker)
     private boolean knownBaselineCalibrated = false;
@@ -60,16 +63,21 @@ public final class DgpsEngine {
 
     public void reset() {
         initialized = false;
+        imuPredictionSec = 0.0;
+        hasRefLla = false;
         lastTowSec = Double.NaN;
+        lastBaseTowSec = Double.NaN;
         biasKeys.clear();
         x = new double[6];
         P = new double[6][6];
         prevSyncTowSec = Double.NaN;
         prevPosEnu = null;
         prevSingleDiffCarrier.clear();
+        previousSignals.clear();
         knownBaselineCalibrated = false;
         pendingCalibEpochsRemaining = 0;
         judge.clearWindow();
+        judge.getRapidSession().reset();
     }
 
     /**
@@ -77,16 +85,26 @@ public final class DgpsEngine {
      * Example: Base Phone is mounted at dock [0, 0, 0] and Rover starts at [0.0, 0.50, 0.85] m.
      */
     public void triggerKnownOriginCalibration(double knownEastM, double knownNorthM, double knownUpM) {
+        if (!(Math.hypot(Math.hypot(knownEastM, knownNorthM), knownUpM) <= 10000)) {
+            throw new IllegalArgumentException("已知基线须为 10 km 以内的有限 ENU 坐标");
+        }
+        reset(); // a new origin invalidates all existing carrier biases and accuracy samples
         this.pendingCalibE = knownEastM;
         this.pendingCalibN = knownNorthM;
         this.pendingCalibU = knownUpM;
         this.pendingCalibEpochsRemaining = 3;
-        this.judge.clearWindow();
+    }
+
+    public int getCalibrationEpochsRemaining() {
+        return pendingCalibEpochsRemaining;
     }
 
     /** Optional 50-100 Hz Android IMU linear-acceleration dead-reckoning step between GNSS epochs. */
     public void predictImuLinearAccelEnu(double axEast, double ayNorth, double azUp, double dtSec) {
-        if (!initialized || dtSec <= 0.0 || dtSec > 0.25) return;
+        if (!initialized || staticBaseMode || !(dtSec > 0 && dtSec <= 0.25)
+                || !(Math.hypot(Math.hypot(axEast, ayNorth), azUp) <= 30)
+                || imuPredictionSec + dtSec > MAX_CONTINUITY_SEC) return;
+        imuPredictionSec += dtSec;
         x[0] += x[3] * dtSec + 0.5 * axEast * dtSec * dtSec;
         x[1] += x[4] * dtSec + 0.5 * ayNorth * dtSec * dtSec;
         x[2] += x[5] * dtSec + 0.5 * azUp * dtSec * dtSec;
@@ -102,11 +120,11 @@ public final class DgpsEngine {
         final RawGnssTypes.SatObs roverObs;
         final double sdCodeM;            // Rover - timeAligned(Base) pseudorange
         final double sdCarrierM;         // Rover - timeAligned(Base) carrier phase
-        final boolean carrierValid;
-        final double codeVarM2;
+        boolean carrierValid;
+        double codeVarM2;
         final double carrierVarM2;
         final double[] losEnu;           // Unit vector [eE, eN, eU] from Base to Satellite
-        final double pivotScore;
+        double pivotScore;
 
         MatchedPair(
                 String key, RawGnssTypes.SignalBand band,
@@ -127,25 +145,173 @@ public final class DgpsEngine {
         }
     }
 
-    /**
-     * Process a pair of Base and Rover GNSS epochs and return a full precision-judged ENU baseline solution.
-     */
+    private static double towDelta(double newer, double older) {
+        double dt = newer - older;
+        if (dt > 302400.0) dt -= 604800.0;
+        if (dt < -302400.0) dt += 604800.0;
+        return dt;
+    }
+
+    private static double median(double[] values, int count) {
+        Arrays.sort(values, 0, count);
+        return (values[count / 2] + values[(count - 1) / 2]) * 0.5;
+    }
+
+    // Common clock offsets affect all signals from one receiver/band. Derive the
+    // center and a conservative scale from peers before choosing a DD pivot.
+    private static double[] robustCenterAndGate(double[] residuals) {
+        double[] work = new double[residuals.length];
+        int n = 0;
+        for (double r : residuals) if (Double.isFinite(r)) work[n++] = r;
+        if (n < 5) return null;
+        double center = median(work, n);
+        for (int i = 0; i < n; i++) work[i] = Math.abs(work[i] - center);
+        return new double[]{center, 5.0 * 1.4826 * median(work, n)};
+    }
+
+    private void screenCode(List<MatchedPair> group, double dt) {
+        if (!initialized || group.size() < 5) return;
+        // Project a *copy* of the state. IMU propagation may already have used some of dt.
+        double remaining = staticBaseMode ? 0 : Math.max(0, dt - imuPredictionSec);
+        double[] predicted = {x[0] + x[3] * remaining, x[1] + x[4] * remaining, x[2] + x[5] * remaining};
+        double[] residual = new double[group.size()];
+        for (int i = 0; i < group.size(); i++) {
+            MatchedPair p = group.get(i);
+            residual[i] = p.sdCodeM + dot3(p.losEnu, predicted);
+        }
+        double[] robust = robustCenterAndGate(residual);
+        if (robust == null) return;
+        for (int i = 0; i < group.size(); i++) {
+            MatchedPair p = group.get(i);
+            double error = Math.abs(residual[i] - robust[0]);
+            double[] h = p.losEnu;
+            double variance = p.codeVarM2 + projectPosVar(h[0], h[1], h[2]);
+            if (error > Math.max(robust[1], 4.0 * Math.sqrt(variance))) {
+                p.codeVarM2 += error * error;
+                p.pivotScore = 0; // A bright reflection on the pivot would bias every DD row.
+            }
+        }
+    }
+
+    // Suzuki (2023), Eq. 4, adapted to each handset separately with common-mode removal.
+    // ADR and Android pseudorange rate have the same sign and are already in metres.
+    private void screenPhaseRate(List<MatchedPair> group, boolean base, double dt, double age) {
+        if (group.size() < 5 || !(dt > 0 && dt <= MAX_CONTINUITY_SEC)) return;
+        double[] residual = new double[group.size()];
+        Arrays.fill(residual, Double.NaN);
+        for (int i = 0; i < group.size(); i++) {
+            MatchedPair p = group.get(i), prev = previousSignals.get(p.key);
+            if (prev == null || !prev.carrierValid || !p.carrierValid) continue;
+            RawGnssTypes.SatObs a = base ? prev.baseObs : prev.roverObs;
+            RawGnssTypes.SatObs b = base ? p.baseObs : p.roverObs;
+            if (Math.abs(a.dopplerRangeRateMps) < 10000 && Math.abs(b.dopplerRangeRateMps) < 10000) {
+                residual[i] = (b.carrierPhaseM - a.carrierPhaseM)
+                        - 0.5 * dt * (a.dopplerRangeRateMps + b.dopplerRangeRateMps);
+            }
+        }
+        double[] robust = robustCenterAndGate(residual);
+        if (robust == null) return;
+        for (int i = 0; i < group.size(); i++) {
+            double error = Math.abs(residual[i] - robust[0]);
+            if (error > Math.max(Math.max(1.0, dt), robust[1])) {
+                MatchedPair p = group.get(i);
+                p.carrierValid = false; // prune ambiguity before TDCP, reacquire on a new arc
+                p.pivotScore = 0;
+                // A bad Base rate could also have corrupted code alignment. Preserve synchronous code.
+                if (base && age > 0) p.codeVarM2 += Math.pow(2.0 * error * age / dt, 2);
+            }
+        }
+    }
+
+    private static boolean validReference(RawGnssTypes.GnssEpoch e) {
+        return e.hasApproxWgs84 && Math.abs(e.approxLatDeg) <= 90.0
+                && Math.abs(e.approxLonDeg) <= 180.0 && Math.abs(e.approxAltM) < 20000.0;
+    }
+
+    /** Keep at most one observation per physical signal, even on HALs reporting duplicate codes. */
+    private static Map<String, RawGnssTypes.SatObs> indexObservations(RawGnssTypes.GnssEpoch e) {
+        Map<String, RawGnssTypes.SatObs> out = new LinkedHashMap<>();
+        for (RawGnssTypes.SatObs s : e.observations) {
+            if (s == null || s.band == null || s.constellation != s.band.constellation
+                    || s.svid <= 0 || s.svid > 255
+                    || !(s.elevationDeg >= MIN_ELEVATION_DEG && s.elevationDeg <= 90)
+                    || !(s.azimuthDeg >= 0 && s.azimuthDeg <= 360)
+                    || !(s.cn0DbHz >= MIN_CN0_DBHZ && s.cn0DbHz <= 80)
+                    || !(s.pseudorangeM > 1e7 && s.pseudorangeM < 4.5e7)
+                    || !(s.pseudorangeSigmaM > 0 && s.pseudorangeSigmaM < 100)) continue;
+            if (s.hasExactSatEcef) {
+                double r = Math.hypot(Math.hypot(s.satX, s.satY), s.satZ);
+                if (!(r > 1.5e7 && r < 5e7)) continue;
+            }
+            RawGnssTypes.SatObs old = out.get(s.key());
+            if (old == null || (s.isCarrierContinuous() != old.isCarrierContinuous()
+                    ? s.isCarrierContinuous() : s.cn0DbHz > old.cn0DbHz)) out.put(s.key(), s);
+        }
+        return out;
+    }
+
+    private double[] lineOfSight(RawGnssTypes.SatObs s) {
+        if (hasRefLla) return BroadcastEphemeris.computeEnuLosUnitVector(s, refLatDeg, refLonDeg, refAltM);
+        // An arbitrary default latitude/longitude would rotate an otherwise valid ECEF vector.
+        double az = Math.toRadians(s.azimuthDeg), el = Math.toRadians(s.elevationDeg);
+        return new double[]{Math.sin(az) * Math.cos(el), Math.cos(az) * Math.cos(el), Math.sin(el)};
+    }
+
+    private static double[] ddRow(MatchedPair pivot, MatchedPair sat) {
+        return new double[]{pivot.losEnu[0] - sat.losEnu[0], pivot.losEnu[1] - sat.losEnu[1],
+                pivot.losEnu[2] - sat.losEnu[2]};
+    }
+
+    /** Distinct directions, independent of how many bands the same satellite transmits. */
+    private static final class Geometry {
+        final Set<Integer> satellites = new HashSet<>();
+        final Set<Long> pairs = new HashSet<>();
+        final List<double[]> rows = new ArrayList<>();
+
+        void add(MatchedPair pivot, MatchedPair sat) {
+            int a = satelliteId(pivot), b = satelliteId(sat);
+            satellites.add(a);
+            satellites.add(b);
+            long key = ((long) Math.min(a, b) << 32) | Math.max(a, b);
+            if (pairs.add(key)) rows.add(ddRow(pivot, sat));
+        }
+
+        boolean usable() {
+            return satellites.size() >= 4 && PrecisionJudge.usableGeometry(rows.toArray(new double[0][]));
+        }
+    }
+
+    private static int satelliteId(MatchedPair p) {
+        return (p.band.constellation << 8) | p.roverObs.svid;
+    }
+
+    /** Returns null for stale, duplicated or unobservable pairs. No predicted placeholder enters the judge. */
     public RawGnssTypes.BaselineSolution processEpochPair(
             RawGnssTypes.GnssEpoch baseEpoch, RawGnssTypes.GnssEpoch roverEpoch) {
         if (baseEpoch == null || roverEpoch == null) return null;
-
-        double dtAlign = roverEpoch.gpsTowSec - baseEpoch.gpsTowSec;
-        if (dtAlign > 302400.0) dtAlign -= 604800.0;
-        if (dtAlign < -302400.0) dtAlign += 604800.0;
+        if (!(baseEpoch.gpsTowSec >= 0 && baseEpoch.gpsTowSec < 604800
+                && roverEpoch.gpsTowSec >= 0 && roverEpoch.gpsTowSec < 604800)) return null;
+        double dtAlign = towDelta(roverEpoch.gpsTowSec, baseEpoch.gpsTowSec);
         double ageSec = Math.abs(dtAlign);
         if (ageSec > MAX_DIFF_AGE_SEC) return null;
+        double dtEpoch = towDelta(roverEpoch.gpsTowSec, lastTowSec);
+        double dtBase = towDelta(baseEpoch.gpsTowSec, lastBaseTowSec);
+        if (initialized) {
+            if (baseEpoch.clockDiscontinuityCount != lastBaseClock
+                    || roverEpoch.clockDiscontinuityCount != lastRoverClock
+                    || dtEpoch > MAX_CONTINUITY_SEC || dtBase > MAX_CONTINUITY_SEC) {
+                reset();
+            } else if (dtBase < 0.001 || dtEpoch < 0.001) {
+                return null;
+            }
+        }
 
-        if (baseEpoch.hasApproxWgs84) {
+        if (validReference(baseEpoch)) {
             refLatDeg = baseEpoch.approxLatDeg;
             refLonDeg = baseEpoch.approxLonDeg;
             refAltM = baseEpoch.approxAltM;
             hasRefLla = true;
-        } else if (!hasRefLla && roverEpoch.hasApproxWgs84) {
+        } else if (!hasRefLla && validReference(roverEpoch)) {
             refLatDeg = roverEpoch.approxLatDeg;
             refLonDeg = roverEpoch.approxLonDeg;
             refAltM = roverEpoch.approxAltM;
@@ -153,28 +319,19 @@ public final class DgpsEngine {
         }
 
         // 1. Index valid Base observations by (Band:SVID)
-        Map<String, RawGnssTypes.SatObs> baseMap = new HashMap<>();
-        for (RawGnssTypes.SatObs b : baseEpoch.observations) {
-            if (b.band != null && b.elevationDeg >= MIN_ELEVATION_DEG && b.cn0DbHz >= MIN_CN0_DBHZ
-                    && Double.isFinite(b.pseudorangeM) && b.pseudorangeM > 1.0e7 && b.pseudorangeM < 4.5e7) {
-                baseMap.put(b.key(), b);
-            }
-        }
+        Map<String, RawGnssTypes.SatObs> baseMap = indexObservations(baseEpoch);
 
         // 2. Match common-view signals and time-align Base to Rover's exact GPS TOW via Doppler range-rate
         Map<RawGnssTypes.SignalBand, List<MatchedPair>> byBand = new EnumMap<>(RawGnssTypes.SignalBand.class);
         double currentBaselineNorm = initialized ? Math.sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]) : 20.0;
 
-        int totalCommon = 0, totalCarrier = 0, totalDualFreq = 0;
-        for (RawGnssTypes.SatObs r : roverEpoch.observations) {
-            if (r.band == null || r.elevationDeg < MIN_ELEVATION_DEG || r.cn0DbHz < MIN_CN0_DBHZ) continue;
-            if (!Double.isFinite(r.pseudorangeM) || r.pseudorangeM < 1.0e7 || r.pseudorangeM > 4.5e7) continue;
-
+        for (RawGnssTypes.SatObs r : indexObservations(roverEpoch).values()) {
             RawGnssTypes.SatObs b = baseMap.get(r.key());
             if (b == null) continue;
 
-            // Time-align Base observation to t_rover using average/Base Doppler range-rate
-            double dopplerRate = Double.isFinite(b.dopplerRangeRateMps) ? b.dopplerRangeRateMps : r.dopplerRangeRateMps;
+            // Only the fixed phone's rate is valid for extrapolating the fixed phone.
+            double dopplerRate = dtAlign == 0.0 ? 0.0 : b.dopplerRangeRateMps;
+            if (!(Math.abs(dopplerRate) < 10000)) continue;
             double bCodeAligned = b.pseudorangeM + dopplerRate * dtAlign;
             double sdCode = r.pseudorangeM - bCodeAligned;
 
@@ -196,15 +353,20 @@ public final class DgpsEngine {
             double basePhaseSigma = r.band.widebandLowMultipath ? 0.0055 : 0.0075;
 
             // Account honestly for GnssStatus Az/El quantization if exact ECEF ephemeris is absent
-            boolean exactEph = b.hasExactSatEcef || r.hasExactSatEcef;
+            boolean exactEph = hasRefLla && (b.hasExactSatEcef || r.hasExactSatEcef);
             double losQuantVar = exactEph ? 0.0 : Math.pow(0.0045 * Math.max(5.0, currentBaselineNorm), 2);
 
-            double codeVar = 2.0 * (baseCodeSigma * baseCodeSigma / sinEl2) * snrFactor + losQuantVar;
-            double phaseVar = 2.0 * (basePhaseSigma * basePhaseSigma / sinEl2) * Math.sqrt(snrFactor)
-                    + Math.pow(0.03 * ageSec, 2) + losQuantVar;
+            double codeVar = Math.max(2.0 * baseCodeSigma * baseCodeSigma / sinEl2 * snrFactor,
+                    b.pseudorangeSigmaM * b.pseudorangeSigmaM + r.pseudorangeSigmaM * r.pseudorangeSigmaM) + losQuantVar;
+            double phaseVar = Math.max(2.0 * basePhaseSigma * basePhaseSigma / sinEl2 * Math.sqrt(snrFactor),
+                    carrierOk ? b.carrierSigmaM * b.carrierSigmaM + r.carrierSigmaM * r.carrierSigmaM : 0)
+                    + Math.pow(RawGnssTypes.SatObs.MAX_RATE_SIGMA_MPS * ageSec, 2)
+                    + Math.pow(0.5 * ageSec * ageSec, 2) + losQuantVar;
 
-            double[] losB = BroadcastEphemeris.computeEnuLosUnitVector(b, refLatDeg, refLonDeg, refAltM);
-            double[] losR = BroadcastEphemeris.computeEnuLosUnitVector(r, refLatDeg, refLonDeg, refAltM);
+            double[] losB = lineOfSight(b), losR = lineOfSight(r);
+            if (!(dot3(losB, losR) > 0.995)) continue;
+            if (exactEph && !b.hasExactSatEcef) losB = losR;
+            if (exactEph && !r.hasExactSatEcef) losR = losB;
             double[] los = new double[]{
                     0.5 * (losB[0] + losR[0]),
                     0.5 * (losB[1] + losR[1]),
@@ -221,50 +383,63 @@ public final class DgpsEngine {
             MatchedPair mp = new MatchedPair(r.key(), r.band, b, r, sdCode, sdCarrier, carrierOk,
                     codeVar, phaseVar, los, score);
             byBand.computeIfAbsent(r.band, k -> new ArrayList<>()).add(mp);
-
-            totalCommon++;
-            if (carrierOk) totalCarrier++;
-            if (r.band.widebandLowMultipath) totalDualFreq++;
         }
 
         // Collect all bands with >= 2 common satellites so Double-Differences can be formed
         List<List<MatchedPair>> activeGroups = new ArrayList<>();
-        List<double[]> ddGeometryList = new ArrayList<>();
+        Geometry code = new Geometry(), carrier = new Geometry(), continuous = new Geometry();
+        Set<Integer> primary = new HashSet<>(), secondary = new HashSet<>();
+        int totalCommon = 0;
         for (List<MatchedPair> group : byBand.values()) {
-            if (group.size() >= 2) {
-                group.sort((a, b) -> Double.compare(b.pivotScore, a.pivotScore));
-                activeGroups.add(group);
-                MatchedPair pivot = group.get(0);
-                for (int i = 1; i < group.size(); i++) {
-                    MatchedPair sat = group.get(i);
-                    ddGeometryList.add(new double[]{
-                            -(sat.losEnu[0] - pivot.losEnu[0]),
-                            -(sat.losEnu[1] - pivot.losEnu[1]),
-                            -(sat.losEnu[2] - pivot.losEnu[2])
-                    });
+            if (group.size() < 2) continue;
+            screenCode(group, dtEpoch);
+            screenPhaseRate(group, true, dtBase, ageSec);
+            screenPhaseRate(group, false, dtEpoch, ageSec);
+            group.sort((a, b) -> a.carrierValid != b.carrierValid
+                    ? Boolean.compare(b.carrierValid, a.carrierValid)
+                    : Double.compare(b.pivotScore, a.pivotScore));
+            activeGroups.add(group);
+            MatchedPair pivot = group.get(0), continuousPivot = null;
+            totalCommon += group.size();
+            for (MatchedPair sat : group) {
+                (sat.band.widebandLowMultipath ? secondary : primary).add(satelliteId(sat));
+                if (sat != pivot) code.add(pivot, sat);
+                if (!sat.carrierValid) continue;
+                if (sat != pivot) carrier.add(pivot, sat);
+                if (prevSingleDiffCarrier.containsKey(sat.key)) {
+                    if (continuousPivot == null) continuousPivot = sat;
+                    else continuous.add(continuousPivot, sat);
                 }
             }
         }
-
-        double[][] ddGeometryH = ddGeometryList.toArray(new double[0][]);
-
-        if (activeGroups.isEmpty() || ddGeometryList.size() < 3) {
-            return judge.buildJudgedSolution(
-                    roverEpoch.gpsTowSec, x[0], x[1], x[2], x[3], x[4], x[5],
-                     initialized ? topLeft3x3(P) : diag3x3(100.0),
-                    ddGeometryH, totalCommon, totalCarrier, totalDualFreq, 0,
-                    false, 1.0, ageSec, 0.0, 0);
+        if (!code.usable()) {
+            reset();
+            return null;
         }
+        primary.retainAll(secondary);
+        int totalDualFreq = primary.size();
+        double[][] ddGeometryH = code.rows.toArray(new double[0][]);
+        boolean continued = continuous.usable();
+        // A newly locked set cannot inherit the previous carrier anchor, even if the
+        // number of locked satellites happens to remain unchanged.
+        if ((knownBaselineCalibrated || pendingCalibEpochsRemaining > 0)
+                && (!carrier.usable() || (initialized && !continued))) {
+            reset();
+        }
+        lastBaseClock = baseEpoch.clockDiscontinuityCount;
+        lastRoverClock = roverEpoch.clockDiscontinuityCount;
+        lastBaseTowSec = baseEpoch.gpsTowSec;
 
         // 3. Initial WLS Double-Difference Pseudorange seed on first valid epoch
         if (!initialized) {
             double[] initBaseline = solveCodeDoubleDifferenceWls(activeGroups);
+            if (initBaseline == null || !(Math.sqrt(dot3(initBaseline, initBaseline)) <= 10000)) {
+                reset();
+                return null;
+            }
             initFilterState(initBaseline, roverEpoch.gpsTowSec);
         } else {
-            double dtEpoch = roverEpoch.gpsTowSec - lastTowSec;
-            if (dtEpoch > 302400.0) dtEpoch -= 604800.0;
-            if (dtEpoch < -302400.0) dtEpoch += 604800.0;
-            predictKinematicFilter(Math.max(0.05, Math.min(dtEpoch, 10.0)));
+            predictKinematicFilter(dtEpoch);
             lastTowSec = roverEpoch.gpsTowSec;
         }
 
@@ -281,11 +456,12 @@ public final class DgpsEngine {
         }
 
         // 6. Ambiguity-Free TDCP (Time-Differenced Carrier Phase) relative motion update!
-        int tdcpCount = applyTdcpRelativeDisplacementUpdate(activeGroups, roverEpoch.gpsTowSec);
+        int tdcpCount = continued ? applyTdcpRelativeDisplacementUpdate(activeGroups, roverEpoch.gpsTowSec) : 0;
 
         // 7. Sequential Kalman Measurement Updates for Double-Differenced Code & Float Carrier Phase
         double postFitChi2 = 0.0;
         int dof = 0;
+        Geometry accepted = new Geometry();
 
         for (List<MatchedPair> group : activeGroups) {
             MatchedPair pivot = group.get(0);
@@ -322,9 +498,10 @@ public final class DgpsEngine {
 
                         // Cycle-slip / unmodeled jump detector: if carrier innovation > 4.5 sigma & > 8 cm, re-seed bias!
                         if (Math.abs(innovPhi) > Math.max(0.08, 4.5 * Math.sqrt(sPrior))) {
-                            resetSingleBiasState(idxSat, sat.sdCarrierM - (-dot3(sat.losEnu, x)), sat.losEnu, sat.carrierVarM2);
+                            setBiasState(idxSat, sat, pivot);
                         } else {
                             double postResPhi = kalmanScalarCarrierUpdate(hx, hy, hz, idxSat, idxPiv, zPhi, rPhi);
+                            accepted.add(pivot, sat);
                             postFitChi2 += (postResPhi * postResPhi) / rPhi;
                             dof++;
                         }
@@ -333,20 +510,29 @@ public final class DgpsEngine {
             }
         }
 
-        // 8. Save current epoch snapshot for next epoch's TDCP step
+        if (!accepted.usable()) {
+            knownBaselineCalibrated = false;
+            pendingCalibEpochsRemaining = 0;
+        }
+
+        // 8. Save motion-compensated SD observations for the next TDCP step.
         prevSyncTowSec = roverEpoch.gpsTowSec;
         prevPosEnu = new double[]{x[0], x[1], x[2]};
         prevSingleDiffCarrier.clear();
+        previousSignals.clear();
         for (List<MatchedPair> group : activeGroups) {
             for (MatchedPair mp : group) {
                 if (mp.carrierValid) {
-                    prevSingleDiffCarrier.put(mp.key, mp.sdCarrierM);
+                    previousSignals.put(mp.key, mp);
+                    prevSingleDiffCarrier.put(mp.key, mp.sdCarrierM + dot3(mp.losEnu, prevPosEnu));
                 }
             }
         }
 
         // 9. Optional Partial Integer Ambiguity Ratio Check (for homogeneous dual-frequency receivers)
-        double[] fixAttempt = tryConservativeBootstrappedFix(activeGroups);
+        double[] fixAttempt = !knownBaselineCalibrated && pendingCalibEpochsRemaining == 0
+                && tdcpCount >= 4 && ageSec <= 0.12 && totalDualFreq >= 5 && accepted.usable()
+                ? tryConservativeBootstrappedFix(activeGroups) : null;
         double outE = x[0], outN = x[1], outU = x[2];
         double[][] outCov = topLeft3x3(P);
         boolean fixedOrCalibrated = knownBaselineCalibrated;
@@ -367,13 +553,15 @@ public final class DgpsEngine {
         }
 
         int effectiveDof = Math.max(1, dof - 3);
-        return judge.buildJudgedSolution(
+        RawGnssTypes.BaselineSolution solution = judge.buildJudgedSolution(
                 roverEpoch.gpsTowSec,
                 outE, outN, outU,
                 x[3], x[4], x[5],
                 outCov, ddGeometryH,
-                totalCommon, totalCarrier, totalDualFreq, tdcpCount,
+                totalCommon, accepted.satellites.size(), totalDualFreq, tdcpCount,
                 fixedOrCalibrated, ratio, ageSec, postFitChi2, effectiveDof);
+        if (solution == null) reset();
+        return solution;
     }
 
     private double[] solveCodeDoubleDifferenceWls(List<List<MatchedPair>> groups) {
@@ -403,7 +591,7 @@ public final class DgpsEngine {
         hth[1][1] += 1e-4;
         hth[2][2] += 1e-4;
         double[][] inv = PrecisionJudge.invert3x3(hth);
-        if (inv == null) return new double[]{0.0, 0.0, 0.0};
+        if (inv == null) return null;
         return new double[]{
                 inv[0][0] * htz[0] + inv[0][1] * htz[1] + inv[0][2] * htz[2],
                 inv[1][0] * htz[0] + inv[1][1] * htz[1] + inv[1][2] * htz[2],
@@ -428,10 +616,13 @@ public final class DgpsEngine {
     private void predictKinematicFilter(double dt) {
         int n = x.length;
         if (!staticBaseMode) {
-            // Constant-velocity propagation on [E, N, U, vE, vN, vU] with slight velocity damping
-            x[0] += x[3] * dt;
-            x[1] += x[4] * dt;
-            x[2] += x[5] * dt;
+            // A caller supplying high-rate IMU has already advanced the mean for part of dt.
+            // The covariance still needs the full epoch-to-epoch transition.
+            double remaining = Math.max(0, dt - imuPredictionSec);
+            x[0] += x[3] * remaining;
+            x[1] += x[4] * remaining;
+            x[2] += x[5] * remaining;
+            imuPredictionSec = 0;
 
             for (int axis = 0; axis < 3; axis++) {
                 int vAxis = axis + 3;
@@ -492,14 +683,18 @@ public final class DgpsEngine {
             }
         }
 
-        // Append newly locked carrier signals with exact analytical Jacobian cross-covariance B_s = sdCarrier + e_s^T * x_pos
-        for (Map.Entry<String, MatchedPair> entry : lockedNow.entrySet()) {
-            String key = entry.getKey();
-            if (!biasKeys.contains(key)) {
-                MatchedPair mp = entry.getValue();
-                double geom = -dot3(mp.losEnu, x);
-                double initBias = mp.sdCarrierM - geom;
-                appendBiasDimensionWithCrossCov(key, initBias, mp.losEnu, mp.carrierVarM2);
+        // Use a surviving bias from the same band as the clock reference on reacquisition.
+        // If the entire band is new, all of its measurements already share one clock epoch.
+        for (List<MatchedPair> group : activeGroups) {
+            MatchedPair reference = null;
+            for (MatchedPair mp : group) {
+                if (biasKeys.contains(mp.key)) { reference = mp; break; }
+            }
+            for (MatchedPair mp : group) {
+                if (mp.carrierValid && !biasKeys.contains(mp.key)) {
+                    appendBiasDimension(mp.key);
+                    setBiasState(x.length - 1, mp, reference);
+                }
             }
         }
     }
@@ -522,7 +717,7 @@ public final class DgpsEngine {
             for (MatchedPair cand : group) {
                 if (cand.carrierValid && prevSingleDiffCarrier.containsKey(cand.key)) {
                     tdcpPivot = cand;
-                    pivDeltaPhi = cand.sdCarrierM - prevSingleDiffCarrier.get(cand.key);
+                    pivDeltaPhi = cand.sdCarrierM + dot3(cand.losEnu, prevPosEnu) - prevSingleDiffCarrier.get(cand.key);
                     break;
                 }
             }
@@ -533,7 +728,7 @@ public final class DgpsEngine {
                 Double prevSd = prevSingleDiffCarrier.get(sat.key);
                 if (prevSd == null) continue;
 
-                double satDeltaPhi = sat.sdCarrierM - prevSd;
+                double satDeltaPhi = sat.sdCarrierM + dot3(sat.losEnu, prevPosEnu) - prevSd;
                 double ddTdcp = satDeltaPhi - pivDeltaPhi;
                 double hx = -(sat.losEnu[0] - tdcpPivot.losEnu[0]);
                 double hy = -(sat.losEnu[1] - tdcpPivot.losEnu[1]);
@@ -552,7 +747,7 @@ public final class DgpsEngine {
             }
         }
 
-        if (rows.size() < 3) return 0;
+        if (!PrecisionJudge.usableGeometry(rows.toArray(new double[0][]))) return 0;
 
         // Solve TDCP delta displacement [dE, dN, dU] and update velocity + smooth relative trajectory
         double[][] hth = new double[3][3];
@@ -574,6 +769,16 @@ public final class DgpsEngine {
         double dE = covDelta[0][0] * htz[0] + covDelta[0][1] * htz[1] + covDelta[0][2] * htz[2];
         double dN = covDelta[1][0] * htz[0] + covDelta[1][1] * htz[1] + covDelta[1][2] * htz[2];
         double dU = covDelta[2][0] * htz[0] + covDelta[2][1] * htz[1] + covDelta[2][2] * htz[2];
+
+        // A slip can pass the prediction gate and still be inconsistent with the
+        // fitted displacement. Reject this velocity update if redundancy exposes it.
+        if (rows.size() > 3) {
+            for (int i = 0; i < rows.size(); i++) {
+                double[] h = rows.get(i);
+                double r = obsZ.get(i) - (h[0] * dE + h[1] * dN + h[2] * dU);
+                if (!(Math.abs(r) <= Math.max(0.08, 4.5 * Math.sqrt(vars.get(i))))) return 0;
+            }
+        }
 
         if (!staticBaseMode) {
             // Update velocity state directly with millimeter/s TDCP precision!
@@ -641,7 +846,7 @@ public final class DgpsEngine {
             }
         }
 
-        if (ddPairs.size() < 4) return null;
+        if (ddPairs.size() < 4 || !PrecisionJudge.usableGeometry(hRows.toArray(new double[0][]))) return null;
 
         double bestCost = 0.0;
         double worstGapMin = Double.POSITIVE_INFINITY;
@@ -654,7 +859,7 @@ public final class DgpsEngine {
             long nearest = Math.round(floatCycles);
             double frac = Math.abs(floatCycles - nearest);
             if (frac > 0.18) return null; // Reject non-integer smartphone hardware phase bias!
-            double varCycles = Math.max(1e-4, (P[iSat][iSat] + P[iPiv][idxSafe(iPiv)] - 2.0 * P[iSat][iPiv]) / (lam * lam));
+            double varCycles = Math.max(1e-4, (P[iSat][iSat] + P[iPiv][iPiv] - 2.0 * P[iSat][iPiv]) / (lam * lam));
             double d1 = frac * frac / varCycles;
             double d2 = (1.0 - frac) * (1.0 - frac) / varCycles;
             bestCost += d1;
@@ -687,12 +892,9 @@ public final class DgpsEngine {
         double fu = inv[2][0] * htz[0] + inv[2][1] * htz[1] + inv[2][2] * htz[2];
 
         // Sanity check: fixed solution must agree with float EKF within 3.5 sigma
-        if (Math.hypot(fe - x[0], fn - x[1]) > 0.45) return null;
+        if (Math.hypot(fe - x[0], fn - x[1]) > Math.min(0.15, 3.5 * Math.sqrt(P[0][0] + P[1][1]))
+                || Math.abs(fu - x[2]) > Math.min(0.30, 3.5 * Math.sqrt(P[2][2]))) return null;
         return new double[]{fe, fn, fu, Math.min(ratio, 99.9)};
-    }
-
-    private int idxSafe(int idx) {
-        return idx;
     }
 
     private int biasStateIndex(String key) {
@@ -773,37 +975,27 @@ public final class DgpsEngine {
         }
     }
 
-    private void resetSingleBiasState(int idx, double newBiasVal, double[] losEnu, double carrierVarM2) {
-        int n = x.length;
-        x[idx] = newBiasVal;
-        for (int i = 0; i < n; i++) {
+    /** B_i = B_ref + (SD_i - SD_ref) + (los_i - los_ref)' p, including Jacobian cross-covariances. */
+    private void setBiasState(int idx, MatchedPair sat, MatchedPair reference) {
+        int ref = reference == null ? -1 : biasStateIndex(reference.key);
+        double[] h = ref < 0 ? sat.losEnu : ddRow(sat, reference);
+        double noise = sat.carrierVarM2 + (ref < 0 ? 0 : reference.carrierVarM2);
+        x[idx] = sat.sdCarrierM + dot3(h, x) + (ref < 0 ? 0 : x[ref] - reference.sdCarrierM);
+        for (int i = 0; i < x.length; i++) {
             if (i == idx) continue;
-            double cross = P[i][0] * losEnu[0] + P[i][1] * losEnu[1] + P[i][2] * losEnu[2];
-            P[i][idx] = cross;
-            P[idx][i] = cross;
+            P[i][idx] = P[idx][i] = dot3(P[i], h) + (ref < 0 ? 0 : P[i][ref]);
         }
-        double posProj = projectPosVar(losEnu[0], losEnu[1], losEnu[2]);
-        P[idx][idx] = posProj + Math.max(1e-4, carrierVarM2);
+        P[idx][idx] = dot3(P[idx], h) + (ref < 0 ? 0 : P[idx][ref]) + Math.max(1e-4, noise);
     }
 
-    private void appendBiasDimensionWithCrossCov(String key, double initVal, double[] losEnu, double carrierVarM2) {
+    private void appendBiasDimension(String key) {
         int oldN = x.length;
         int newN = oldN + 1;
-        double[] nx = Arrays.copyOf(x, newN);
-        nx[oldN] = initVal;
+        x = Arrays.copyOf(x, newN);
         double[][] nP = new double[newN][newN];
         for (int r = 0; r < oldN; r++) {
             System.arraycopy(P[r], 0, nP[r], 0, oldN);
         }
-        // Since initVal = sdCarrier + e^T * x_pos, d(initVal)/dx_pos = e^T -> Cov(x_i, B) = sum_{a=0..2} P[i][a] * e[a]
-        for (int i = 0; i < oldN; i++) {
-            double cross = P[i][0] * losEnu[0] + P[i][1] * losEnu[1] + P[i][2] * losEnu[2];
-            nP[i][oldN] = cross;
-            nP[oldN][i] = cross;
-        }
-        double posProj = projectPosVar(losEnu[0], losEnu[1], losEnu[2]);
-        nP[oldN][oldN] = posProj + Math.max(1e-4, carrierVarM2);
-        x = nx;
         P = nP;
         biasKeys.add(key);
     }
@@ -841,7 +1033,4 @@ public final class DgpsEngine {
         };
     }
 
-    private static double[][] diag3x3(double v) {
-        return new double[][]{{v, 0, 0}, {0, v, 0}, {0, 0, v}};
-    }
 }

@@ -110,6 +110,7 @@ public final class PrecisionJudge {
         public String captureStep1Origin(Collection<double[]> windowSamples) {
             List<double[]> pts = tailSamples(windowSamples, 20);
             if (pts.size() < 3) return "样本不足（请在起点 O 静置至少 5 秒）";
+            pointAMeanEnu = null;
             originMeanEnu = meanEnu(pts);
             originStaticJitter2dM = std2d(pts, originMeanEnu);
             accumulatedPathM = 0.0;
@@ -122,6 +123,7 @@ public final class PrecisionJudge {
         /** Step 2: Lock tape-measure point A (at true distance L meters from O, any azimuth!) & compute chord error. */
         public String captureStep2TapePointA(Collection<double[]> windowSamples, double trueTapeDistanceM) {
             if (originMeanEnu == null) return "请先执行 Step 1 锁定起点 O";
+            if (!(trueTapeDistanceM > 0) || !Double.isFinite(trueTapeDistanceM)) return "卷尺真值必须是有限正数";
             List<double[]> pts = tailSamples(windowSamples, 10);
             if (pts.size() < 3) return "样本不足（请在标尺点 A 静置至少 5 秒）";
             pointAMeanEnu = meanEnu(pts);
@@ -136,18 +138,16 @@ public final class PrecisionJudge {
         /** Step 3: Robot drives loop O -> A -> B -> O and stops back on starting mark O; outputs full RapidTestReport. */
         public RapidTestReport captureStep3LoopClosureAtOrigin(Collection<double[]> windowSamples) {
             List<double[]> pts = tailSamples(windowSamples, 8);
-            if (originMeanEnu == null || pts.size() < 2) {
+            if (originMeanEnu == null || pointAMeanEnu == null || pts.size() < 3) {
                 return new RapidTestReport(0, trueChordLengthM, 0, 9.9, 9.9, 9.9, 0,
-                        RawGnssTypes.PrecisionGrade.DEGRADED, "请先完成 Step 1 起点 O 采样后再执行归零闭环评定");
+                        RawGnssTypes.PrecisionGrade.DEGRADED, "请先锁定起点 O 和标尺点 A，回到 O 后至少采集 3 个有效历元");
             }
             double[] endMean = meanEnu(pts);
             double loop2d = Math.hypot(endMean[0] - originMeanEnu[0], endMean[1] - originMeanEnu[1]);
             double loopUp = Math.abs(endMean[2] - originMeanEnu[2]);
 
-            double measuredChord = (pointAMeanEnu != null)
-                    ? Math.hypot(pointAMeanEnu[0] - originMeanEnu[0], pointAMeanEnu[1] - originMeanEnu[1])
-                    : 0.0;
-            double chordAbsErr = (pointAMeanEnu != null) ? Math.abs(measuredChord - trueChordLengthM) : loop2d;
+            double measuredChord = Math.hypot(pointAMeanEnu[0] - originMeanEnu[0], pointAMeanEnu[1] - originMeanEnu[1]);
+            double chordAbsErr = Math.abs(measuredChord - trueChordLengthM);
 
             // Worst-case composite metric across static jitter (x2 for 95%), chord scale error, and loop closure error
             double composite95 = Math.max(2.0 * originStaticJitter2dM, Math.max(chordAbsErr, loop2d));
@@ -230,6 +230,11 @@ public final class PrecisionJudge {
             boolean ambiguityCalibratedOrFixed, double ambiguityRatio,
             double ageOfDiffSec, double postFitChi2, int dof) {
 
+        if (!Double.isFinite(gpsTowSec) || !Double.isFinite(eastM) || !Double.isFinite(northM) || !Double.isFinite(upM)
+                || !Double.isFinite(velEastMps) || !Double.isFinite(velNorthMps) || !Double.isFinite(velUpMps)
+                || !Double.isFinite(postFitChi2) || postFitChi2 < 0 || !Double.isFinite(ageOfDiffSec)
+                || ageOfDiffSec < 0 || !validCovariance(rawCov3x3)) return null;
+
         // 1. Empirical variance-of-unit-weight inflation (protects against smartphone multipath overconfidence)
         double sigma0 = (dof > 0 && postFitChi2 > 0.0) ? Math.sqrt(postFitChi2 / dof) : 1.0;
         double inflation = Math.max(1.0, Math.min(sigma0, 6.0));
@@ -283,7 +288,13 @@ public final class PrecisionJudge {
                 r95Horizontal, commonSignalCount, carrierLockedCount,
                 ambiguityCalibratedOrFixed, hdop, sigma0);
 
-        recordSolution(eastM, northM, upM);
+        if (vdop > 15.0 || ageOfDiffSec > 0.65) grade = RawGnssTypes.PrecisionGrade.DEGRADED;
+        if (ageOfDiffSec > 0.12 && grade == RawGnssTypes.PrecisionGrade.CM_GRADE) {
+            grade = RawGnssTypes.PrecisionGrade.DM_HIGH;
+        }
+        if (hdop <= 8.0 && vdop <= 15.0 && commonSignalCount >= 4 && ageOfDiffSec <= 0.65) {
+            recordSolution(eastM, northM, upM);
+        }
         double jitter2d = computeWindowJitter2d();
 
         String diag = String.format(Locale.US,
@@ -303,7 +314,8 @@ public final class PrecisionJudge {
     public static RawGnssTypes.PrecisionGrade classifyGrade(
             double r95HorizontalM, int commonSignals, int carrierLocked,
             boolean calibratedOrFixed, double hdop, double sigma0) {
-        if (commonSignals < 4 || !Double.isFinite(r95HorizontalM) || r95HorizontalM > 2.50 || hdop > 8.0) {
+        if (commonSignals < 4 || !(r95HorizontalM > 0 && r95HorizontalM <= 2.5)
+                || !(hdop > 0 && hdop <= 8.0) || !(sigma0 >= 0 && sigma0 <= 6.0)) {
             return RawGnssTypes.PrecisionGrade.DEGRADED;
         }
         if (r95HorizontalM <= 0.12 && carrierLocked >= 5 && calibratedOrFixed && sigma0 <= 2.2) {
@@ -414,6 +426,7 @@ public final class PrecisionJudge {
     }
 
     public static RawGnssTypes.PrecisionGrade classifyEmpiricalR95(double r95M) {
+        if (!(r95M >= 0)) return RawGnssTypes.PrecisionGrade.DEGRADED;
         if (r95M <= 0.12) return RawGnssTypes.PrecisionGrade.CM_GRADE;
         if (r95M <= 0.35) return RawGnssTypes.PrecisionGrade.DM_HIGH;
         if (r95M <= 0.90) return RawGnssTypes.PrecisionGrade.SUB_METER;
@@ -430,10 +443,32 @@ public final class PrecisionJudge {
         return sorted[lo] * (1.0 - frac) + sorted[hi] * frac;
     }
 
+    // For a computed position, require a finite symmetric positive-definite matrix.
+    // Clamping a negative variance before taking sqrt would produce false precision.
+    static boolean validCovariance(double[][] p) {
+        if (p == null || p.length < 3) return false;
+        for (int i = 0; i < 3; i++) {
+            if (p[i] == null || p[i].length < 3 || !(p[i][i] > 0 && p[i][i] < 1e12)) return false;
+            for (int j = 0; j < i; j++) {
+                if (!(Math.abs(p[i][j] - p[j][i]) <= 1e-7 * Math.sqrt(p[i][i] * p[j][j]))) return false;
+            }
+        }
+        double a = p[1][0] / Math.sqrt(p[0][0] * p[1][1]);
+        double b = p[2][0] / Math.sqrt(p[0][0] * p[2][2]);
+        double c = p[2][1] / Math.sqrt(p[1][1] * p[2][2]);
+        return Math.abs(a) < 1 && 1 + 2 * a * b * c - a * a - b * b - c * c > 0;
+    }
+
+    static boolean usableGeometry(double[][] h) {
+        double[] dops = computeRelativeDops(h);
+        return dops[0] <= 8.0 && dops[1] <= 15.0;
+    }
+
     private static double[] computeRelativeDops(double[][] h) {
         if (h == null || h.length < 3) return new double[]{99.9, 99.9, 99.9};
         double[][] a = new double[3][3];
         for (double[] row : h) {
+            if (row == null || row.length < 3) return new double[]{99.9, 99.9, 99.9};
             for (int r = 0; r < 3; r++) {
                 for (int c = 0; c < 3; c++) {
                     a[r][c] += row[r] * row[c];

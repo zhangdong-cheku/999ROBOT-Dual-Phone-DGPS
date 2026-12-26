@@ -82,7 +82,7 @@ public final class RadarPlotView extends View {
             maxSpanM = Math.max(maxSpanM, Math.hypot(latest.eastM, latest.northM) + latest.semiMajor95M * 1.3);
         }
         double[] niceRanges = {0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0};
-        double spanM = niceRanges[niceRanges.length - 1];
+        double spanM = Math.max(maxSpanM, niceRanges[niceRanges.length - 1]);
         for (double nr : niceRanges) {
             if (maxSpanM <= nr) {
                 spanM = nr;
@@ -147,7 +147,7 @@ public final class RadarPlotView extends View {
             dotPaint.setColor(gradeColor);
             c.drawCircle(rx, ry, 5.5f * d, dotPaint);
         } else {
-            c.drawText("等待 Base 基准站与 Rover 本机共视卫星观测...", 12 * d, h - 14 * d, textPaint);
+            c.drawText("等待有效位置观测或已知起点", 12 * d, h - 14 * d, textPaint);
         }
     }
 }
